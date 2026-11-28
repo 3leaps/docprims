@@ -37,13 +37,14 @@ use with `CGO_ENABLED=0`.
    pure-Go tree implement one contract (DDR-0001, `schemas/`) and pass one
    shared conformance suite. `.fulmen/repo.yaml` declares the class, profile,
    trees and extensions.
-2. **Go tree operates first.** The repo bootstraps one tree at a time, as
-   ADR-0018 §2 allows. It declares `profile_status: bootstrapping` with Go as
-   the operating tree, and only the Go tree is graded against the shared
-   vectors until the Rust tree catches up. Vector expectations are authored as
-   data, never snapshotted from the Go tree. When both trees pass, the repo
-   flips to `profile_status: locked`, the same-PR lockstep rule starts, and the
-   flip is recorded in the release notes.
+2. **Go tree operates first; v0.2.0 ships locked.** The repo bootstraps one
+   tree at a time, as ADR-0018 decision 2 allows. It declares
+   `profile_status: bootstrapping` with Go as the operating tree, and only the
+   Go tree is graded against the shared vectors until the Rust tree catches
+   up. Vector expectations are authored as data, never snapshotted from the Go
+   tree. v0.2.0 is not tagged until both trees pass the shared suite and the
+   repo has flipped to `profile_status: locked`. The flip starts the same-PR
+   lockstep rule and is recorded in the release notes.
 3. **Single Rust crate.** `docprims-core`, `docprims-text` and
    `docprims-ooxml` merge into one `docprims` crate with internal modules.
    `docprims-cli` stays a thin CLI over it. Both forbid unsafe code. Each
@@ -75,14 +76,17 @@ use with `CGO_ENABLED=0`.
    (MIT); adding them widens the Go dependency allow-list and is recorded when
    it happens.
 6. **Retire cgo and the C ABI.** `bindings/go/docprims`, `ffi/docprims-ffi`,
-   `cbindgen.toml` and the vendored libraries are removed from the tree in
-   v0.2. The nested Go module was already tagged, so until then it is declared
-   as a `legacy-go-module` extension. v0.1.5 is its final release (ADR-0009).
-   Git history is not rewritten.
+   `cbindgen.toml` and the vendored libraries are removed from the tree for
+   the v0.2 line. The nested Go module was already tagged, so it is declared
+   as a `legacy-go-module` extension until then. v0.2.0 is the cutover
+   boundary under ADR-0018 decision 5 and repository-classes §4.3; ADR-0009
+   records the cutover. Git history and historical tags are not rewritten.
 7. **TypeScript as WASM.** `@3leaps/docprims` 0.2.x is a zero-import
    `wasm32-unknown-unknown` module built from the Rust crate: bytes in, JSON
-   out, no filesystem access. The napi-rs addon is retired and npm 0.1.x is
-   deprecated with a pointer to 0.2.0.
+   out, no filesystem access. ADR-0018 decision 2 allows Rust-compiled
+   WebAssembly for pure-compute libraries, so this is not a declared
+   extension. The napi-rs addon is retired and npm 0.1.x is deprecated with a
+   pointer to 0.2.0.
 8. **Python via PyO3.** A new `docprims` wheel (`abi3-py310`) built with
    maturin from the Rust crate.
 9. **Isolation.** `bindings/typescript` and `bindings/python` are separate
@@ -106,8 +110,9 @@ use with `CGO_ENABLED=0`.
 
 - Two implementations of OOXML, XML and PDF must be kept in lockstep once the
   repo is locked.
-- TypeScript and Python come from the Rust tree, so they follow the Rust tree
-  rather than the Go tree during bootstrap.
+- TypeScript and Python come from the Rust tree, and v0.2.0 waits for both
+  trees, so the Go-first order does not shorten the time to a first v0.2
+  release.
 - TypeScript 0.2.x is a breaking change from the 0.1.x napi addon (paths no
   longer accepted; bytes only).
 - HTML and Markdown are unavailable to pure-Go consumers in v0.2.
@@ -148,10 +153,10 @@ first.
 
 ## References
 
-- crucible ADR-0018 and `docs/standards/repository-classes.md` (Profile B,
-  C6, P3, P7, §4)
+- crucible ADR-0018, decisions 2, 3 and 5, and
+  `docs/standards/repository-classes.md` (Profile B, C6, P3, P7, §4.1, §4.3)
 - yamlprims ADR-0004 (Profile B pure-Go twin and isolated WASM/PyO3 bindings)
 - [ADR-0008](ADR-0008-canonprims-sibling-dependency.md),
-  [ADR-0009](ADR-0009-signed-releases-and-v0.1-cgo-deprecation.md),
+  [ADR-0009](ADR-0009-signed-releases-and-v0.1-cgo-cutover.md),
   [DDR-0001](DDR-0001-extract-v1-receipts-refusals-and-limits.md),
   [SDR-0003](SDR-0003-pdf-scope-limits-and-refusals.md)

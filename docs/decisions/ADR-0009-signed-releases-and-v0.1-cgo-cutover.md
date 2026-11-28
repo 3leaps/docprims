@@ -1,4 +1,4 @@
-# ADR-0009: Signed Releases, Registry Publishing, and v0.1 cgo Deprecation
+# ADR-0009: Signed Releases, Registry Publishing, and v0.1 cgo Cutover
 
 > **Status**: Accepted
 > **Date**: 2026-11-13
@@ -36,11 +36,21 @@ tagged. Its users are, as far as we know, inside the 3leaps estate.
    only be configured once the crate exists. From v0.2.1, publishing uses OIDC
    trusted publishing with no long-lived tokens, as ADR-0006 already does for
    npm.
-5. **v0.1 cgo deprecation, kept light.** v0.1.5 is tagged by the maintainer
-   as the final release of the cgo Go module and the napi-rs npm package. Its
-   release notes point to v0.2 and the pure-Go `extract` package. v0.2 removes
-   the nested module (ADR-0007). There is no compatibility shim or migration
-   tool.
+5. **v0.1 cgo cutover, kept light.** This follows ADR-0018 decision 5 and
+   repository-classes §4.3, with v0.2.0 as the cutover boundary.
+   - v0.1.5 is tagged by the maintainer as the final planned release of the
+     cgo Go module and the napi-rs npm package. Its release notes point to
+     v0.2 and the pure-Go `extract` package. A maintenance patch on the v0.1
+     line, if ever needed, keeps the old nested-module tag choreography.
+   - v0.2.0 ships the operating pure-Go root entry point
+     `github.com/3leaps/docprims/extract`, with both trees locked
+     (ADR-0007). It retires the nested `bindings/go/docprims` module, its
+     static archives and its secondary `bindings/go/docprims/vX.Y.Z` tags for
+     the new line. Historical tags stay.
+   - `CHANGELOG.md` and `docs/releases/v0.2.0.md` record the import-path
+     change, the retired artifacts and the lock status. The release is
+     checked by importing the root tag with `CGO_ENABLED=0`.
+   - There is no compatibility shim or migration tool.
 
 ## Consequences
 
@@ -77,6 +87,7 @@ publisher can be configured.
 
 ## References
 
-- crucible `docs/standards/repository-classes.md` C6, C7
+- crucible ADR-0018 decision 5 and `docs/standards/repository-classes.md`
+  C6, C7, §4.3
 - [ADR-0006](ADR-0006-typescript-npm-publishing.md),
   [ADR-0007](ADR-0007-profile-b-go-twin-and-wasm-pyo3-bindings.md)

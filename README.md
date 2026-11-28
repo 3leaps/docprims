@@ -7,7 +7,7 @@ Content extraction from documents in a permissive licensing toolkit.
 
 > **v0.2 relaunch in progress.** docprims is becoming a Profile B prim: one Rust crate plus a pure-Go twin
 > (no cgo), with PDF support and signed releases. The Go tree is the operating tree while the repo bootstraps;
-> the Rust tree follows. See [ADR-0007](docs/decisions/ADR-0007-profile-b-go-twin-and-wasm-pyo3-bindings.md)
+> the Rust tree follows, and v0.2.0 ships once both trees pass. See [ADR-0007](docs/decisions/ADR-0007-profile-b-go-twin-and-wasm-pyo3-bindings.md)
 > and the [decision index](docs/decisions/README.md). The instructions below describe v0.1.x.
 
 ## Overview

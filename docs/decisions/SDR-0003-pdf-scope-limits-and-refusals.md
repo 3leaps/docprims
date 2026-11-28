@@ -94,8 +94,8 @@ enter a shipped dependency closure.
 
 ### Release gate
 
-PDF ships in a release only when the operating tree passes the doccorpus
-conformance and hostile tiers for PDF. A release never ships PDF on partial
+PDF ships in a release only when both trees pass the doccorpus conformance
+and hostile tiers for PDF. A release never ships PDF on partial
 qualification; if the gate is not met, that release ships without PDF.
 
 ## Consequences

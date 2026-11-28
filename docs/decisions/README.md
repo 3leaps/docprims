@@ -23,7 +23,7 @@ This directory contains architectural, design, and security decision records for
 | [ADR-0006](ADR-0006-typescript-npm-publishing.md) | TypeScript npm Publishing Standard | Accepted | 2026-01-31 |
 | [ADR-0007](ADR-0007-profile-b-go-twin-and-wasm-pyo3-bindings.md) | Profile B Go Twin, Single Rust Crate, and WASM/PyO3 Bindings | Accepted | 2026-11-13 |
 | [ADR-0008](ADR-0008-canonprims-sibling-dependency.md) | canonprims as a Sibling Prim Dependency | Accepted | 2026-11-13 |
-| [ADR-0009](ADR-0009-signed-releases-and-v0.1-cgo-deprecation.md) | Signed Releases, Registry Publishing, and v0.1 cgo Deprecation | Accepted | 2026-11-13 |
+| [ADR-0009](ADR-0009-signed-releases-and-v0.1-cgo-cutover.md) | Signed Releases, Registry Publishing, and v0.1 cgo Cutover | Accepted | 2026-11-13 |
 
 ### Design Decision Records (DDR)
 

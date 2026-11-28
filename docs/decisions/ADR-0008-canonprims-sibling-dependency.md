@@ -14,15 +14,17 @@ use canonprims, the estate's Profile B prim for RFC 8785 (JSON
 Canonicalization Scheme) output, whose conformance suite already pins the
 canonicalisation rules.
 
-crucible ADR-0018 §3 allows a prim to depend on a sibling prim under four
+crucible ADR-0018 decision 3 allows a prim to depend on a sibling prim under four
 rules, checked by repository-classes P7. docprims would be the first prim to
 use that allowance.
 
 ## Decision
 
 1. **Depend on canonprims now**, in both trees, for canonical output of every
-   machine contract in DDR-0001: the Rust crate `canonprims` and its pure-Go
-   package. canonprims is Profile B, so the Go tree stays cgo-free.
+   machine contract in DDR-0001: its Rust crates (`canonprims-core` and
+   `canonprims-json` on crates.io) and its pure-Go module
+   (`github.com/3leaps/canonprims`). canonprims is Profile B, so the Go tree
+   stays cgo-free.
 2. **Not a leaf.** `.fulmen/repo.yaml` declares `leaf: false` and allow-lists
    canonprims per tree. The dependency check fails on any other prim import.
 3. **P7 obligations.**
@@ -72,7 +74,8 @@ checks.
 
 ## References
 
-- crucible ADR-0018 §3 and `docs/standards/repository-classes.md` P7, §4
+- crucible ADR-0018 decision 3 and `docs/standards/repository-classes.md` P7,
+  §4.1
 - RFC 8785, JSON Canonicalization Scheme
 - [ADR-0007](ADR-0007-profile-b-go-twin-and-wasm-pyo3-bindings.md),
   [DDR-0001](DDR-0001-extract-v1-receipts-refusals-and-limits.md)
