@@ -1742,21 +1742,73 @@ def check_coverage_profile(
 
 
 def min_pdf_line_glyphs(line_text: str) -> int:
-    """Exact conservative minimum positioned glyphs required to assemble a pdf:line under the <= 32 scalar/glyph cap (§4.2, §4.5).
-    Tabs (U+0009) and multi-space runs are never synthesized; at most one isolated single space (flanked by non-space/non-tab
-    scalars) can be synthesized per adjacent pair among m <= k line items, so L - min(I, m - 1) <= 32 * m."""
+    """Exact position-aware minimum positioned glyphs required to assemble a pdf:line under the <= 32 scalar/glyph cap (§4.2, §4.5).
+    Tabs (U+0009) and multi-space runs are never synthesized; an isolated single space (flanked by non-space/non-tab scalars)
+    can be synthesized only at an actual boundary between two adjacent line items, each emitting 1..32 scalars."""
     n = len(line_text)
-    isolated_spaces = sum(
-        1
-        for i in range(1, n - 1)
-        if line_text[i] == " " and line_text[i - 1] not in (" ", "\t") and line_text[i + 1] not in (" ", "\t")
-    )
-    return max(1, (n - isolated_spaces + 31) // 32, (n + 33) // 33)
+    if n == 0:
+        return 1
+    dp = [n + 1] * (n + 1)
+    dp[0] = 0
+    for pos in range(n):
+        g = dp[pos] + 1
+        if g > dp[n]:
+            continue
+        limit = min(n, pos + 32)
+        for end in range(pos + 1, limit + 1):
+            if g < dp[end]:
+                dp[end] = g
+            if (
+                end < n
+                and 0 < end < n - 1
+                and line_text[end] == " "
+                and line_text[end - 1] not in (" ", "\t")
+                and line_text[end + 1] not in (" ", "\t")
+            ):
+                if g < dp[end + 1]:
+                    dp[end + 1] = g
+    return max(1, dp[n])
 
 
 def min_xml_encoded_bytes(text: str) -> int:
     """Encoding-independent lower bound on source XML bytes (valid across UTF-8, UTF-16LE, UTF-16BE, and character entities)."""
     return sum(1 if ord(ch) < 0x80 else (2 if ord(ch) <= 0xFFFF else 4) for ch in text)
+
+
+def _check_ooxml_stream_and_ratio_bounds(
+    stem: str,
+    fmt_kind: str,
+    *,
+    stream_mins: list[int],
+    min_total_decoded: int,
+    input_bytes: int,
+    budgets: dict[str, int],
+) -> None:
+    """Verify every OOXML decoded-stream lower bound against max_decoded_stream_bytes, max_total_decoded_bytes,
+    and the Central-Directory decompression-ratio/grace ceiling (§2.2, §5.4) across all outcome=='ok' bundles."""
+    min_single = max(stream_mins)
+    require(
+        budgets["max_decoded_stream_bytes"] >= min_single,
+        f"{stem}: {fmt_kind} requires max_decoded_stream_bytes >= {min_single}, got {budgets['max_decoded_stream_bytes']}",
+    )
+    require(
+        budgets["max_total_decoded_bytes"] >= min_total_decoded,
+        f"{stem}: {fmt_kind} requires max_total_decoded_bytes >= {min_total_decoded}, got {budgets['max_total_decoded_bytes']}",
+    )
+    compressed_avail = max(0, input_bytes - 22)
+    grace = budgets["decompression_ratio_grace_bytes"]
+    ratio = budgets["max_decompression_ratio"]
+    ratio_ceiling = max(grace, compressed_avail * ratio)
+    require(
+        min_single <= ratio_ceiling,
+        f"{stem}: {fmt_kind} required stream bytes ({min_single}) exceed decompression-ratio/grace ceiling ({ratio_ceiling})",
+    )
+    over_grace_sum = sum(m for m in stream_mins if m > grace)
+    if over_grace_sum > 0:
+        require(
+            over_grace_sum <= compressed_avail * ratio,
+            f"{stem}: {fmt_kind} over-grace decoded streams ({over_grace_sum}) exceed archive compressed ratio capacity ({compressed_avail * ratio})",
+        )
 
 
 def _check_mid_page_truncation_feasibility(
@@ -1930,14 +1982,15 @@ def check_ok_bundle_semantics(
 
             slide_stream_mins: list[int] = []
             for idx, p in enumerate(pages, start=1):
+                s_cands = len(leaves_by_slide[idx])
                 s_text_min = sum(min_xml_encoded_bytes(str(lf["text"])) for lf in leaves_by_slide[idx])
                 if resolved_cause == "mid_page" and idx == len(pages):
+                    s_cands += 1
                     s_text_min += 1
-                # Each <p:pic> element requires >= 6 XML bytes even as self-closing <pic/> under default namespace
-                slide_stream_mins.append(15 + 6 * p["image_count"] + s_text_min)
+                # Each <p:pic> requires >= 6 XML bytes (<pic/>) and each <a:p><a:t>..</a:t></a:p> leaf >= 14 XML framing bytes
+                slide_stream_mins.append(15 + 6 * p["image_count"] + 14 * s_cands + s_text_min)
 
-            min_single_stream = max([15] + slide_stream_mins)
-            min_total_decoded = 3 * 15 + sum(slide_stream_mins)
+            pptx_streams = [15, 15, 15] + slide_stream_mins
             require(
                 budgets["max_archive_entries"] >= min_entries,
                 f"{stem}: PPTX requires max_archive_entries >= {min_entries}, got {budgets['max_archive_entries']}",
@@ -1946,13 +1999,13 @@ def check_ok_bundle_semantics(
                 budgets["max_object_depth"] >= min_depth,
                 f"{stem}: PPTX requires max_object_depth >= {min_depth}, got {budgets['max_object_depth']}",
             )
-            require(
-                budgets["max_decoded_stream_bytes"] >= min_single_stream,
-                f"{stem}: PPTX requires max_decoded_stream_bytes >= {min_single_stream}, got {budgets['max_decoded_stream_bytes']}",
-            )
-            require(
-                budgets["max_total_decoded_bytes"] >= min_total_decoded,
-                f"{stem}: PPTX requires max_total_decoded_bytes >= {min_total_decoded}, got {budgets['max_total_decoded_bytes']}",
+            _check_ooxml_stream_and_ratio_bounds(
+                stem,
+                "pptx",
+                stream_mins=pptx_streams,
+                min_total_decoded=sum(pptx_streams),
+                input_bytes=input_bytes,
+                budgets=budgets,
             )
             if resolved_cause == "mid_page":
                 eff_stream_cap = min(
@@ -1980,17 +2033,22 @@ def check_ok_bundle_semantics(
 
         if fmt_kind == "docx":
             require(input_bytes >= 22, f"{stem}: valid DOCX ZIP requires input_bytes >= 22, got {input_bytes}")
-            min_doc_xml = 15 + sum_leaf_xml_min + (1 if resolved_cause == "mid_page" else 0)
+            # Even under default namespace + nested <txbxContent><p>, every flushed candidate leaf requires >= 10 XML tag bytes (<p><t>...</t></p>)
+            min_doc_xml = (
+                (15 + 10 * total_cand_leaves if total_cand_leaves >= 1 else 15)
+                + sum_leaf_xml_min
+                + (1 if resolved_cause == "mid_page" else 0)
+            )
             min_depth = 4 if total_cand_leaves >= 1 else 2
             require(budgets["max_archive_entries"] >= 2, f"{stem}: DOCX requires max_archive_entries >= 2")
             require(budgets["max_object_depth"] >= min_depth, f"{stem}: DOCX requires max_object_depth >= {min_depth}")
-            require(
-                budgets["max_decoded_stream_bytes"] >= min_doc_xml,
-                f"{stem}: DOCX requires max_decoded_stream_bytes >= {min_doc_xml}",
-            )
-            require(
-                budgets["max_total_decoded_bytes"] >= 15 + min_doc_xml,
-                f"{stem}: DOCX requires max_total_decoded_bytes >= {15 + min_doc_xml}",
+            _check_ooxml_stream_and_ratio_bounds(
+                stem,
+                "docx",
+                stream_mins=[15, min_doc_xml],
+                min_total_decoded=15 + min_doc_xml,
+                input_bytes=input_bytes,
+                budgets=budgets,
             )
             if resolved_cause == "mid_page":
                 eff_stream_cap = min(
@@ -2009,21 +2067,39 @@ def check_ok_bundle_semantics(
                 )
         elif fmt_kind == "xlsx":
             require(input_bytes >= 22, f"{stem}: valid XLSX ZIP requires input_bytes >= 22, got {input_bytes}")
-            distinct_sheets = {str(b["loc"]["part"]) for b in leaves}  # type: ignore[index]
-            min_sheets_opened = max(len(distinct_sheets), 1 if total_cand_leaves >= 1 else 0)
+            sheet_order: list[str] = []
+            sheet_stats: dict[str, list[int]] = {}
+            for b in leaves:
+                sp = str(b["loc"]["part"])  # type: ignore[index]
+                if sp not in sheet_stats:
+                    sheet_order.append(sp)
+                    sheet_stats[sp] = [0, 0]  # [cand_rows, non_empty_cells]
+                sheet_stats[sp][0] += 1
+                sheet_stats[sp][1] += sum(1 for c in b["cells"] if str(c) != "")  # type: ignore[index]
+            if resolved_cause == "mid_page":
+                if sheet_order:
+                    sheet_stats[sheet_order[-1]][0] += 1
+                    sheet_stats[sheet_order[-1]][1] += 1
+                else:
+                    sheet_order.append("__cand_sheet__")
+                    sheet_stats["__cand_sheet__"] = [1, 1]
+
+            min_sheets_opened = len(sheet_order)
             min_entries = 3 + min_sheets_opened
             min_depth = 5 if total_cand_leaves >= 1 else 3
+            # Each opened worksheet needs >= 15 root bytes (<worksheet><sheetData/></worksheet>), +11 per <row>..</row>,
+            # and +15 per non-empty cell (<c><v>0</v></c>, safe even under 100% sharedStrings index reuse!).
+            sheet_mins = [15 + 11 * sheet_stats[sp][0] + 15 * sheet_stats[sp][1] for sp in sheet_order]
             distinct_literals = {
                 str(c) for b in leaves for c in b["cells"] if str(c) != "" and str(c) not in ("TRUE", "FALSE")  # type: ignore[index]
             }
-            max_lit_min = max((min_xml_encoded_bytes(s) for s in distinct_literals), default=0)
-            min_single_stream = max(15, 25 if total_cand_leaves >= 1 else 15, max_lit_min + 7)
-            min_total_decoded = (
-                3 * 15
-                + min_sheets_opened * 25
-                + sum(min_xml_encoded_bytes(s) for s in distinct_literals)
-                + (1 if (resolved_cause == "mid_page" and not distinct_literals) else 0)
-            )
+            lit_mins = [min_xml_encoded_bytes(s) for s in distinct_literals]
+            max_lit_stream = max((m + 7 for m in lit_mins), default=15)
+            # Every distinct literal (> 1 byte) must appear at least once either inline in a sheet or in sharedStrings.xml;
+            # subtracting 1 byte per literal prevents double-counting the single '0' index placeholder in <c><v>0</v></c>.
+            extra_lit_bytes = sum(max(0, m - 1) for m in lit_mins)
+            xlsx_streams = [15, 15, 15] + sheet_mins
+            min_total_decoded = sum(xlsx_streams) + extra_lit_bytes
             require(
                 budgets["max_archive_entries"] >= min_entries,
                 f"{stem}: XLSX requires max_archive_entries >= {min_entries}, got {budgets['max_archive_entries']}",
@@ -2032,13 +2108,13 @@ def check_ok_bundle_semantics(
                 budgets["max_object_depth"] >= min_depth,
                 f"{stem}: XLSX requires max_object_depth >= {min_depth}, got {budgets['max_object_depth']}",
             )
-            require(
-                budgets["max_decoded_stream_bytes"] >= min_single_stream,
-                f"{stem}: XLSX requires max_decoded_stream_bytes >= {min_single_stream}, got {budgets['max_decoded_stream_bytes']}",
-            )
-            require(
-                budgets["max_total_decoded_bytes"] >= min_total_decoded,
-                f"{stem}: XLSX requires max_total_decoded_bytes >= {min_total_decoded}, got {budgets['max_total_decoded_bytes']}",
+            _check_ooxml_stream_and_ratio_bounds(
+                stem,
+                "xlsx",
+                stream_mins=xlsx_streams + ([max_lit_stream] if max_lit_stream > max(xlsx_streams) else []),
+                min_total_decoded=min_total_decoded,
+                input_bytes=input_bytes,
+                budgets=budgets,
             )
             if resolved_cause == "mid_page":
                 eff_stream_cap = min(
@@ -2057,9 +2133,19 @@ def check_ok_bundle_semantics(
                     budgets=budgets,
                 )
         elif fmt_kind == "xml":
-            min_xml_depth = 2 if total_cand_leaves >= 2 else 1
-            min_tag_bytes = 7 if total_cand_leaves >= 1 else 4
-            min_req_input = min_tag_bytes + sum_leaf_utf8 + (1 if resolved_cause == "mid_page" else 0)
+            if resolved_cause == "none":
+                k_xml = len(leaves)
+                min_xml_depth = 2 if k_xml >= 2 else 1
+                # Alternating root/child text (<r>L1<b>L2</b>L3...</r>) requires >= 7 bytes for root + 7 per child pair (+4 if even k >= 2)
+                min_tag_bytes = 4 if k_xml == 0 else (7 * ((k_xml + 1) // 2) + (4 if k_xml % 2 == 0 else 0))
+                min_req_input = min_tag_bytes + sum_leaf_utf8
+            else:
+                # Streaming XML stops immediately at the element boundary (<tag> or </tag>) that flushes the rejected candidate leaf
+                # before unparsed trailing closing tags are inspected (e.g. 7-byte prefix <a>X<b> under max_output_bytes=0).
+                k_xml = len(leaves) + 1
+                min_tag_bytes = 3 + 3 * k_xml
+                min_req_input = min_tag_bytes + sum_leaf_utf8 + 1
+                min_xml_depth = 2 if (k_xml >= 2 or input_bytes == 7) else 1
             require(
                 input_bytes >= min_req_input,
                 f"{stem}: XML requires input_bytes >= {min_req_input}, got {input_bytes}",
@@ -2069,7 +2155,7 @@ def check_ok_bundle_semantics(
                 f"{stem}: XML with {total_cand_leaves} candidate leaves requires max_object_depth >= {min_xml_depth}",
             )
             if resolved_cause == "mid_page":
-                rem_xml_bytes = input_bytes - 7 - sum_leaf_utf8
+                rem_xml_bytes = input_bytes - min_tag_bytes - sum_leaf_utf8
                 _check_mid_page_truncation_feasibility(
                     stem,
                     emitted_blocks=block_count,
@@ -2080,8 +2166,17 @@ def check_ok_bundle_semantics(
                     budgets=budgets,
                 )
         elif fmt_kind in ("markdown", "html"):
+            # Markdown CommonMark 4-space tab-stop expansion (0x09 -> up to 4 UTF-8 bytes) and HTML NUL/named-entity
+            # expansion (0x00 -> 3-byte U+FFFD, &nGt; -> 5 UTF-8 bytes from 5 raw bytes) bound emitted UTF-8 per raw input byte,
+            # while separating k >= 2 blocks requires >= k - 1 block-delimiter bytes.
+            exp_factor = 4 if fmt_kind == "markdown" else 3
             if total_cand_leaves >= 1:
-                require(input_bytes >= 1, f"{stem}: non-empty/truncated {fmt_kind} requires input_bytes >= 1")
+                sum_all_utf8 = sum_leaf_utf8 + (1 if resolved_cause == "mid_page" else 0)
+                min_text_input = (sum_all_utf8 + exp_factor - 1) // exp_factor + max(0, len(leaves) - 1)
+                require(
+                    input_bytes >= min_text_input,
+                    f"{stem}: {fmt_kind} requires input_bytes >= {min_text_input} for {sum_all_utf8} leaf UTF-8 bytes across {total_cand_leaves} candidate leaves, got {input_bytes}",
+                )
             if resolved_cause == "mid_page":
                 _check_mid_page_truncation_feasibility(
                     stem,
@@ -2089,7 +2184,7 @@ def check_ok_bundle_semantics(
                     emitted_leaves=len(leaves),
                     emitted_bytes=output_bytes,
                     new_container=0,
-                    max_cand_leaf_bytes=3 * input_bytes,
+                    max_cand_leaf_bytes=exp_factor * input_bytes,
                     budgets=budgets,
                 )
 
@@ -3401,6 +3496,26 @@ def main() -> None:
     l65["budgets"]["max_positioned_glyphs"] = 2  # type: ignore[index]
     check_ok_bundle_semantics("pdf-65-isolated-space-2-glyphs-ok", r65, d65, l65, cov=c65, expected_subject_uri="urn:docprims:receipt:" + "ab" * 32)
 
+    # Uneven-run and clustered-space segmentation controls around isolated spaces
+    for uneven_line, bad_glyph_cap in (
+        ("A " + "B" * 63, 2),
+        ("A" * 63 + " B", 2),
+        ("A B " + "C" * 94, 3),
+    ):
+        ru, du, cu, lu = make_single_line_pdf_bundle(uneven_line)
+        lu["budgets"]["max_positioned_glyphs"] = bad_glyph_cap  # type: ignore[index]
+        assert_semantic_failure(
+            lambda r=ru, d=du, c=cu, l=lu: check_ok_bundle_semantics(
+                "pdf-uneven-isolated-space-bad", r, d, l, cov=c, expected_subject_uri="urn:docprims:receipt:" + "ab" * 32
+            ),
+            f"uneven isolated-space line (len={len(uneven_line)}) cannot pass with max_positioned_glyphs={bad_glyph_cap}",
+        )
+        lu_ok = copy.deepcopy(lu)
+        lu_ok["budgets"]["max_positioned_glyphs"] = bad_glyph_cap + 1  # type: ignore[index]
+        check_ok_bundle_semantics(
+            "pdf-uneven-isolated-space-ok", ru, du, lu_ok, cov=cu, expected_subject_uri="urn:docprims:receipt:" + "ab" * 32
+        )
+
     # 1 admitted line + 1 rejected mid-page line requires >= 2 positioned glyphs under BOTH max_output_bytes and max_blocks cutoffs!
     for cutoff_label, mb_val, mo_val in (("max_output_bytes", 50000, 2), ("max_blocks", 2, 52428800)):
         rt, dt, ct, lt = make_single_line_pdf_bundle("Hi", truncated_mid_page=True, max_blocks_val=mb_val)
@@ -3614,6 +3729,234 @@ def main() -> None:
         ),
         "16-byte XML cannot trigger max_blocks=1000 or max_output_bytes=1000 truncation",
     )
+
+    # 7-byte streaming-truncated XML prefix positive control (<a>X<b> under max_output_bytes=0, max_object_depth=2)
+    xml_7b_trunc_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": "",
+        "blocks": [],
+    }
+    xml_7b_trunc_rec: dict[str, object] = copy.deepcopy(xml_trunc_rec)
+    xml_7b_trunc_rec["input_bytes"] = 7
+    xml_7b_trunc_rec["quality"] = copy.deepcopy(xml_7b_trunc_doc["quality"])
+    xml_7b_trunc_lim = copy.deepcopy(cap0_trunc_lim)
+    xml_7b_trunc_lim["budgets"]["max_object_depth"] = 2  # type: ignore[index]
+    check_ok_bundle_semantics("xml-7byte-prefix-trunc-ok", xml_7b_trunc_rec, xml_7b_trunc_doc, xml_7b_trunc_lim)
+    xml_7b_depth1_lim = copy.deepcopy(xml_7b_trunc_lim)
+    xml_7b_depth1_lim["budgets"]["max_object_depth"] = 1  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("xml-7byte-prefix-trunc-depth1-bad", xml_7b_trunc_rec, xml_7b_trunc_doc, xml_7b_depth1_lim),
+        "7-byte streaming-truncated XML (<a>X<b>) requires child start tag at depth 2",
+    )
+
+    # Per-leaf framing markup lower bounds for 1,000 one-character leaves across XML, DOCX, PPTX, and XLSX
+    k_many = 1000
+    many_text = "\n".join(["A"] * k_many)
+
+    xml_1000_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": many_text,
+        "blocks": [
+            {
+                "id": f"b{i}",
+                "kind": "xml:text",
+                "text": "A",
+                "doc_text_range": {"start_byte": 2 * i, "end_byte": 2 * i + 1},
+                "loc": {"kind": "xml:locator", "index": i},
+            }
+            for i in range(k_many)
+        ],
+    }
+    xml_1000_bad_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    xml_1000_bad_rec["format"] = {"family": "text", "kind": "xml"}
+    xml_1000_bad_rec["input_bytes"] = 1007
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("xml-1000-leaves-1007bytes-bad", xml_1000_bad_rec, xml_1000_doc, def_lim),
+        "1,000-leaf XML cannot fit in input_bytes=1007 without element delimiter tags",
+    )
+
+    docx_1000_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": many_text,
+        "blocks": [
+            {
+                "id": f"b{i}",
+                "kind": "docx:paragraph",
+                "text": "A",
+                "doc_text_range": {"start_byte": 2 * i, "end_byte": 2 * i + 1},
+                "loc": {"kind": "docx:locator", "part": "word/document.xml", "paragraph_index": i},
+            }
+            for i in range(k_many)
+        ],
+    }
+    docx_1000_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    docx_1000_rec["format"] = {"family": "ooxml", "kind": "docx"}
+    docx_1000_bad_lim = copy.deepcopy(def_lim)
+    docx_1000_bad_lim["budgets"]["max_decoded_stream_bytes"] = 1015  # type: ignore[index]
+    docx_1000_bad_lim["budgets"]["max_total_decoded_bytes"] = 1030  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("docx-1000-leaves-1015stream-bad", docx_1000_rec, docx_1000_doc, docx_1000_bad_lim),
+        "1,000-paragraph DOCX cannot pass with stream/total decoded budgets 1015/1030",
+    )
+
+    pptx_1000_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": many_text,
+        "pages": [
+            {
+                "page": 1,
+                "width_mpt": 960000,
+                "height_mpt": 540000,
+                "rotation_deg": 0,
+                "line_count": k_many,
+                "utf8_bytes": k_many,
+                "scalar_count": k_many,
+                "image_count": 0,
+                "unmapped_glyph_count": 0,
+            }
+        ],
+        "blocks": [
+            {
+                "id": "p1",
+                "kind": "pptx:slide",
+                "doc_text_range": {"start_byte": 0, "end_byte": 2 * k_many - 1},
+                "children": [f"b{i}" for i in range(k_many)],
+                "loc": {"kind": "pptx:locator", "part": "ppt/slides/slide1.xml", "slide": 1},
+            }
+        ]
+        + [
+            {
+                "id": f"b{i}",
+                "kind": "pptx:paragraph",
+                "parent": "p1",
+                "text": "A",
+                "doc_text_range": {"start_byte": 2 * i, "end_byte": 2 * i + 1},
+                "loc": {"kind": "pptx:locator", "part": "ppt/slides/slide1.xml", "slide": 1, "paragraph_index": i},
+            }
+            for i in range(k_many)
+        ],
+    }
+    pptx_1000_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    pptx_1000_rec["format"] = {"family": "ooxml", "kind": "pptx"}
+    pptx_1000_cov: dict[str, object] = {
+        "capabilities": ["contract: coverage-attestation/v0"],
+        "attestation_id": "urn:uuid:00000000-0000-4000-8000-000000000097",
+        "subject": {"subject_uri": "urn:docprims:receipt:" + "ef" * 32},
+        "emitter": {"name": "docprims", "version": "0.2.0", "relation": "producer"},
+        "as_of": "2026-12-10T00:00:00Z",
+        "coverage_state": "complete",
+        "claims": [
+            {"scope": {"prefix": "pages"}, "basis": "confirmed", "method": "enumerated", "volume": {"unit": "pages_enumerated", "observed": 1, "expected": 1}},
+            {"scope": {"partition": {"page": "1"}}, "basis": "confirmed", "method": "enumerated", "volume": {"unit": "utf8_bytes", "observed": k_many}},
+        ],
+    }
+    pptx_1000_bad_lim = copy.deepcopy(def_lim)
+    pptx_1000_bad_lim["budgets"]["max_decoded_stream_bytes"] = 1015  # type: ignore[index]
+    pptx_1000_bad_lim["budgets"]["max_total_decoded_bytes"] = 1060  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "pptx-1000-leaves-1015stream-bad",
+            pptx_1000_rec,
+            pptx_1000_doc,
+            pptx_1000_bad_lim,
+            cov=pptx_1000_cov,
+            expected_subject_uri="urn:docprims:receipt:" + "ef" * 32,
+        ),
+        "1,000-paragraph PPTX cannot pass with stream/total decoded budgets 1015/1060",
+    )
+
+    xlsx_1000_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": many_text,
+        "blocks": [
+            {
+                "id": f"b{i}",
+                "kind": "xlsx:row",
+                "text": "A",
+                "cells": ["A"],
+                "doc_text_range": {"start_byte": 2 * i, "end_byte": 2 * i + 1},
+                "loc": {
+                    "kind": "xlsx:locator",
+                    "part": "xl/worksheets/sheet1.xml",
+                    "sheet_index": 0,
+                    "sheet_name": "S",
+                    "row_1based": i + 1,
+                },
+            }
+            for i in range(k_many)
+        ],
+    }
+    xlsx_1000_bad_lim = copy.deepcopy(def_lim)
+    xlsx_1000_bad_lim["budgets"]["max_decoded_stream_bytes"] = 25  # type: ignore[index]
+    xlsx_1000_bad_lim["budgets"]["max_total_decoded_bytes"] = 71  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("xlsx-1000-rows-25stream-bad", ex6_rec_full, xlsx_1000_doc, xlsx_1000_bad_lim),
+        "1,000-row XLSX cannot pass with stream/total decoded budgets 25/71",
+    )
+
+    # OOXML decompression-ratio/grace ceiling checks on complete bundles (DOCX, XLSX, PPTX)
+    strict_ratio_lim = copy.deepcopy(def_lim)
+    strict_ratio_lim["budgets"]["decompression_ratio_grace_bytes"] = 0  # type: ignore[index]
+    strict_ratio_lim["budgets"]["max_decompression_ratio"] = 1  # type: ignore[index]
+
+    tiny_docx_rec = copy.deepcopy(utf16_docx_rec)
+    tiny_docx_rec["input_bytes"] = 25
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("docx-ratio-ceiling-bad", tiny_docx_rec, utf16_docx_doc, strict_ratio_lim),
+        "complete DOCX exceeding decompression_ratio_grace_bytes=0 and max_decompression_ratio=1 at input_bytes=25 rejected",
+    )
+    tiny_xlsx_rec = copy.deepcopy(ex6_rec_full)
+    tiny_xlsx_rec["input_bytes"] = 25
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("xlsx-ratio-ceiling-bad", tiny_xlsx_rec, ex6_doc, strict_ratio_lim),
+        "complete XLSX exceeding decompression_ratio_grace_bytes=0 and max_decompression_ratio=1 at input_bytes=25 rejected",
+    )
+    tiny_pptx_rec = copy.deepcopy(pptx_100_pics_rec)
+    tiny_pptx_rec["input_bytes"] = 25
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "pptx-ratio-ceiling-bad",
+            tiny_pptx_rec,
+            pptx_100_pics_doc,
+            strict_ratio_lim,
+            cov=pptx_100_pics_cov,
+            expected_subject_uri="urn:docprims:receipt:" + "cd" * 32,
+        ),
+        "complete PPTX exceeding decompression_ratio_grace_bytes=0 and max_decompression_ratio=1 at input_bytes=25 rejected",
+    )
+
+    # Complete Markdown and HTML source-derived input_bytes lower bounds (1,000-char ASCII paragraph cannot come from 1-byte input)
+    ascii_1000 = "A" * 1000
+    for txt_fmt, blk_kind, loc_obj in (
+        ("markdown", "md:paragraph", {"kind": "text:line_range", "start_line": 1, "end_line": 1}),
+        ("html", "html:paragraph", {"kind": "html:locator", "index": 0}),
+    ):
+        txt_1000_doc: dict[str, object] = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "complete", "reasons": []},
+            "text": ascii_1000,
+            "blocks": [
+                {
+                    "id": "b0",
+                    "kind": blk_kind,
+                    "text": ascii_1000,
+                    "doc_text_range": {"start_byte": 0, "end_byte": 1000},
+                    "loc": loc_obj,
+                }
+            ],
+        }
+        txt_1byte_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+        txt_1byte_rec["format"] = {"family": "text", "kind": txt_fmt}
+        txt_1byte_rec["input_bytes"] = 1
+        assert_semantic_failure(
+            lambda r=txt_1byte_rec, d=txt_1000_doc: check_ok_bundle_semantics(f"{txt_fmt}-1000chars-1byte-bad", r, d, def_lim),
+            f"complete 1,000-char {txt_fmt} paragraph cannot succeed with input_bytes=1",
+        )
 
     total_neg = SCHEMA_NEG_CONTROLS + SEMANTIC_NEG_CONTROLS
     print(
