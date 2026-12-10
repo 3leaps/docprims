@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "contract:docprims-extraction/v0/refusal.schema.json",
   "title": "docprims Extraction Refusal",
-  "description": "Closed refusal vocabulary shared across Go and Rust trees, CLI envelopes, receipts, and corpus expectations.",
+  "description": "Closed refusal vocabulary shared across Go and Rust trees, CLI envelopes, receipts, and corpus expectations. Omits implementation-dependent observed byte counts so refusals remain byte-identical across engines.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -25,14 +25,6 @@
     },
     "budget": {
       "$ref": "#/$defs/non_negative_safe_int"
-    },
-    "observed": {
-      "$ref": "#/$defs/non_negative_safe_int"
-    },
-    "detail": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 512
     }
   },
   "allOf": [
@@ -58,8 +50,7 @@
               "unsupported_security_handler"
             ]
           },
-          "budget": false,
-          "observed": false
+          "budget": false
         }
       }
     },
@@ -83,8 +74,7 @@
               "encrypted_archive"
             ]
           },
-          "budget": false,
-          "observed": false
+          "budget": false
         }
       }
     },
@@ -154,8 +144,7 @@
               "coordinate_overflow"
             ]
           },
-          "budget": false,
-          "observed": false
+          "budget": false
         }
       }
     }

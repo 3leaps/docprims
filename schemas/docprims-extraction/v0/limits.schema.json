@@ -18,7 +18,8 @@
     },
     "profile_id": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9._:-]*$"
+      "pattern": "^[a-z][a-z0-9._:-]*$",
+      "maxLength": 128
     },
     "revision": {
       "type": "integer",
@@ -101,13 +102,9 @@
   "$defs": {
     "capabilities": {
       "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      },
       "minItems": 1,
-      "uniqueItems": true,
-      "contains": {
+      "maxItems": 1,
+      "items": {
         "const": "contract: docprims-extraction/v0"
       }
     },

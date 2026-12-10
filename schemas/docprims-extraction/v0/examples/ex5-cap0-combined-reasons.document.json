@@ -1,0 +1,39 @@
+{
+  "capabilities": [
+    "contract: docprims-extraction/v0"
+  ],
+  "quality": {
+    "status": "partial",
+    "reasons": [
+      "image_only_pages",
+      "limit_truncated",
+      "undecodable_glyphs"
+    ]
+  },
+  "text": "",
+  "pages": [
+    {
+      "page": 1,
+      "width_mpt": 612000,
+      "height_mpt": 792000,
+      "rotation_deg": 0,
+      "line_count": 0,
+      "utf8_bytes": 0,
+      "scalar_count": 0,
+      "image_count": 1,
+      "unmapped_glyph_count": 0
+    },
+    {
+      "page": 2,
+      "width_mpt": 612000,
+      "height_mpt": 792000,
+      "rotation_deg": 0,
+      "line_count": 0,
+      "utf8_bytes": 0,
+      "scalar_count": 0,
+      "image_count": 0,
+      "unmapped_glyph_count": 3
+    }
+  ],
+  "blocks": []
+}

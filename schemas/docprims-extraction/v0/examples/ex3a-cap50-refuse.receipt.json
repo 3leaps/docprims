@@ -21,14 +21,17 @@
     "effective_limits_jcs_sha256": "sha256:f294485fc093580f073069ddeca2987ba99cc02ce3785aac01e89e33585c7019"
   },
   "security_posture": {
-    "encrypted": false
+    "state": "encrypted",
+    "handler": "standard",
+    "revision": 6,
+    "empty_user_password": true,
+    "permissions_mask": -1516
   },
   "sensitivity": "unknown",
   "outcome": "refused",
   "refusal": {
     "kind": "limit_exceeded",
     "code": "max_output_bytes",
-    "budget": 50,
-    "observed": 66
+    "budget": 50
   }
 }

@@ -28,41 +28,7 @@
       "$ref": "#/$defs/non_negative_safe_int"
     },
     "format": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "family",
-        "kind"
-      ],
-      "properties": {
-        "family": {
-          "type": "string",
-          "enum": [
-            "pdf",
-            "ooxml",
-            "text",
-            "unknown"
-          ]
-        },
-        "kind": {
-          "type": "string",
-          "enum": [
-            "pdf",
-            "docx",
-            "xlsx",
-            "pptx",
-            "markdown",
-            "html",
-            "xml",
-            "unknown"
-          ]
-        },
-        "container_version": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 32
-        }
-      }
+      "$ref": "#/$defs/format_descriptor"
     },
     "engine": {
       "type": "object",
@@ -85,7 +51,8 @@
         },
         "version": {
           "type": "string",
-          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+          "maxLength": 64
         }
       }
     },
@@ -104,7 +71,8 @@
       "properties": {
         "profile_id": {
           "type": "string",
-          "pattern": "^[a-z][a-z0-9._:-]*$"
+          "pattern": "^[a-z][a-z0-9._:-]*$",
+          "maxLength": 128
         },
         "revision": {
           "type": "integer",
@@ -117,53 +85,7 @@
       }
     },
     "security_posture": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "encrypted"
-      ],
-      "properties": {
-        "encrypted": {
-          "type": "boolean"
-        },
-        "handler": {
-          "type": "string",
-          "minLength": 1
-        },
-        "revision": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 32
-        },
-        "empty_user_password": {
-          "type": "boolean"
-        },
-        "permissions_mask": {
-          "$ref": "#/$defs/safe_int"
-        }
-      },
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "encrypted": {
-                "const": false
-              }
-            },
-            "required": [
-              "encrypted"
-            ]
-          },
-          "then": {
-            "properties": {
-              "handler": false,
-              "revision": false,
-              "empty_user_password": false,
-              "permissions_mask": false
-            }
-          }
-        }
-      ]
+      "$ref": "#/$defs/security_posture"
     },
     "sensitivity": {
       "const": "unknown"
@@ -177,6 +99,274 @@
     },
     "document_jcs_sha256": {
       "$ref": "#/$defs/sha256_digest"
+    },
+    "quality": {
+      "$ref": "#/$defs/quality"
+    },
+    "refusal": {
+      "$ref": "contract:docprims-extraction/v0/refusal.schema.json"
+    }
+  },
+  "allOf": [
+    {
+      "oneOf": [
+        {
+          "properties": {
+            "outcome": {
+              "const": "ok"
+            },
+            "refusal": false,
+            "security_posture": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "state": {
+                      "const": "unencrypted"
+                    }
+                  },
+                  "required": [
+                    "state"
+                  ]
+                },
+                {
+                  "properties": {
+                    "state": {
+                      "const": "encrypted"
+                    },
+                    "empty_user_password": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "state",
+                    "handler",
+                    "revision",
+                    "empty_user_password",
+                    "permissions_mask"
+                  ]
+                }
+              ]
+            }
+          },
+          "required": [
+            "outcome",
+            "document_jcs_sha256",
+            "quality"
+          ]
+        },
+        {
+          "properties": {
+            "outcome": {
+              "const": "refused"
+            },
+            "document_jcs_sha256": false,
+            "quality": false
+          },
+          "required": [
+            "outcome",
+            "refusal"
+          ]
+        }
+      ]
+    },
+    {
+      "if": {
+        "properties": {
+          "outcome": {
+            "const": "refused"
+          },
+          "refusal": {
+            "properties": {
+              "kind": {
+                "const": "encrypted"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          }
+        },
+        "required": [
+          "outcome",
+          "refusal"
+        ]
+      },
+      "then": {
+        "properties": {
+          "security_posture": {
+            "properties": {
+              "state": {
+                "const": "encrypted"
+              }
+            },
+            "required": [
+              "state"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {
+        "const": "contract: docprims-extraction/v0"
+      }
+    },
+    "sha256_digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "safe_int": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "non_negative_safe_int": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "format_descriptor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "family",
+            "kind"
+          ],
+          "properties": {
+            "family": {
+              "const": "pdf"
+            },
+            "kind": {
+              "const": "pdf"
+            },
+            "container_version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "family",
+            "kind"
+          ],
+          "properties": {
+            "family": {
+              "const": "ooxml"
+            },
+            "kind": {
+              "enum": [
+                "docx",
+                "xlsx",
+                "pptx"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "family",
+            "kind"
+          ],
+          "properties": {
+            "family": {
+              "const": "text"
+            },
+            "kind": {
+              "enum": [
+                "markdown",
+                "html",
+                "xml"
+              ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "family",
+            "kind"
+          ],
+          "properties": {
+            "family": {
+              "const": "unknown"
+            },
+            "kind": {
+              "const": "unknown"
+            }
+          }
+        }
+      ]
+    },
+    "security_posture": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "uninspected"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "unencrypted"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "handler"
+          ],
+          "properties": {
+            "state": {
+              "const": "encrypted"
+            },
+            "handler": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "empty_user_password": {
+              "type": "boolean"
+            },
+            "permissions_mask": {
+              "$ref": "#/$defs/safe_int"
+            }
+          }
+        }
+      ]
     },
     "quality": {
       "type": "object",
@@ -207,66 +397,47 @@
             ]
           }
         }
-      }
-    },
-    "refusal": {
-      "$ref": "contract:docprims-extraction/v0/refusal.schema.json"
-    }
-  },
-  "oneOf": [
-    {
-      "properties": {
-        "outcome": {
-          "const": "ok"
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "complete"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reasons": {
+                "maxItems": 0
+              }
+            }
+          }
         },
-        "refusal": false
-      },
-      "required": [
-        "outcome",
-        "document_jcs_sha256",
-        "quality"
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "partial"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reasons": {
+                "minItems": 1
+              }
+            }
+          }
+        }
       ]
-    },
-    {
-      "properties": {
-        "outcome": {
-          "const": "refused"
-        },
-        "document_jcs_sha256": false,
-        "quality": false
-      },
-      "required": [
-        "outcome",
-        "refusal"
-      ]
-    }
-  ],
-  "$defs": {
-    "capabilities": {
-      "type": "array",
-      "items": {
-        "type": "string",
-        "minLength": 1
-      },
-      "minItems": 1,
-      "uniqueItems": true,
-      "contains": {
-        "const": "contract: docprims-extraction/v0"
-      }
-    },
-    "sha256_digest": {
-      "type": "string",
-      "pattern": "^sha256:[0-9a-f]{64}$"
-    },
-    "safe_int": {
-      "type": "integer",
-      "minimum": -9007199254740991,
-      "maximum": 9007199254740991
-    },
-    "non_negative_safe_int": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 9007199254740991
     }
   }
 }

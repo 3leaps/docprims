@@ -4,7 +4,7 @@
   ],
   "attestation_id": "urn:uuid:00000000-0000-4000-8000-000000000001",
   "subject": {
-    "subject_uri": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    "subject_uri": "urn:docprims:receipt:a6ef95d68c7d46b8d2e2ebeab9ede1ce79928d8a3f5e09d099c6392935541623"
   },
   "emitter": {
     "name": "docprims",

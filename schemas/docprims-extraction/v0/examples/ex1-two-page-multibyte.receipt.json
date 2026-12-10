@@ -21,7 +21,11 @@
     "effective_limits_jcs_sha256": "sha256:918c1c86929d4db6258e8ca31999b45896a5e3c99ae3d8b0096bc35d70821b9a"
   },
   "security_posture": {
-    "encrypted": false
+    "state": "encrypted",
+    "handler": "standard",
+    "revision": 6,
+    "empty_user_password": true,
+    "permissions_mask": -1516
   },
   "sensitivity": "unknown",
   "outcome": "ok",
