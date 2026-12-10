@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "contract:docprims-extraction/v0/receipt.schema.json",
   "title": "docprims Extraction Receipt",
-  "description": "Per-call runtime provenance, limits binding, security posture, and outcome envelope. Carries engine identity and binds either the canonical document JCS digest or the closed refusal.",
+  "description": "Per-call runtime provenance, limits binding, security posture, and outcome envelope. Carries engine identity and binds either the canonical document JCS digest or the closed refusal with strict format/phase/posture coupling.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -107,519 +107,494 @@
       "$ref": "contract:docprims-extraction/v0/refusal.schema.json"
     }
   },
-  "allOf": [
+  "oneOf": [
     {
+      "properties": {
+        "outcome": {
+          "const": "ok"
+        },
+        "refusal": false
+      },
+      "required": [
+        "outcome",
+        "document_jcs_sha256",
+        "quality"
+      ],
       "oneOf": [
         {
+          "properties": {
+            "format": {
+              "properties": {
+                "family": {
+                  "enum": [
+                    "pdf",
+                    "ooxml",
+                    "text"
+                  ]
+                }
+              },
+              "required": [
+                "family"
+              ]
+            },
+            "security_posture": {
+              "$ref": "#/$defs/posture_unencrypted"
+            }
+          }
+        },
+        {
+          "properties": {
+            "format": {
+              "properties": {
+                "family": {
+                  "const": "pdf"
+                },
+                "kind": {
+                  "const": "pdf"
+                }
+              },
+              "required": [
+                "family",
+                "kind"
+              ]
+            },
+            "security_posture": {
+              "$ref": "#/$defs/posture_pdf_authenticated_encrypted"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "properties": {
+        "outcome": {
+          "const": "refused"
+        },
+        "document_jcs_sha256": false,
+        "quality": false
+      },
+      "required": [
+        "outcome",
+        "refusal"
+      ],
+      "oneOf": [
+        {
+          "properties": {
+            "format": {
+              "properties": {
+                "family": {
+                  "const": "unknown"
+                }
+              },
+              "required": [
+                "family"
+              ]
+            },
+            "refusal": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "max_input_bytes",
+                    "unknown_format"
+                  ]
+                }
+              },
+              "required": [
+                "code"
+              ]
+            },
+            "security_posture": {
+              "$ref": "#/$defs/posture_uninspected"
+            }
+          }
+        },
+        {
+          "properties": {
+            "format": {
+              "properties": {
+                "family": {
+                  "const": "text"
+                }
+              },
+              "required": [
+                "family"
+              ]
+            }
+          },
           "oneOf": [
             {
               "properties": {
-                "outcome": {
-                  "const": "ok"
-                },
-                "refusal": false,
-                "security_posture": {
+                "refusal": {
                   "properties": {
-                    "state": {
-                      "const": "unencrypted"
+                    "code": {
+                      "enum": [
+                        "max_input_bytes",
+                        "format_disabled",
+                        "format_not_implemented_in_tree",
+                        "invalid_utf8"
+                      ]
                     }
                   },
                   "required": [
-                    "state"
+                    "code"
                   ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_uninspected"
                 }
-              },
-              "required": [
-                "outcome",
-                "document_jcs_sha256",
-                "quality"
-              ]
+              }
             },
             {
               "properties": {
-                "outcome": {
-                  "const": "ok"
-                },
-                "refusal": false,
-                "format": {
+                "refusal": {
                   "properties": {
-                    "family": {
-                      "const": "pdf"
-                    },
-                    "kind": {
-                      "const": "pdf"
+                    "code": {
+                      "enum": [
+                        "max_object_depth",
+                        "max_blocks",
+                        "max_output_bytes"
+                      ]
                     }
                   },
                   "required": [
-                    "family",
-                    "kind"
+                    "code"
                   ]
                 },
                 "security_posture": {
+                  "$ref": "#/$defs/posture_unencrypted"
+                }
+              }
+            },
+            {
+              "properties": {
+                "format": {
                   "properties": {
-                    "state": {
-                      "const": "encrypted"
-                    },
-                    "handler": {
-                      "const": "standard"
-                    },
-                    "revision": {
-                      "type": "integer",
-                      "enum": [
-                        2,
-                        3,
-                        4,
-                        5,
-                        6
-                      ]
-                    },
-                    "empty_user_password": {
-                      "const": true
+                    "kind": {
+                      "const": "xml"
                     }
                   },
                   "required": [
-                    "state",
-                    "handler",
-                    "revision",
-                    "empty_user_password",
-                    "permissions_mask"
+                    "kind"
                   ]
+                },
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "const": "invalid_xml"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_unencrypted"
                 }
-              },
-              "required": [
-                "outcome",
-                "document_jcs_sha256",
-                "quality"
-              ]
+              }
             }
           ]
         },
         {
           "properties": {
-            "outcome": {
-              "const": "refused"
-            },
-            "document_jcs_sha256": false,
-            "quality": false
+            "format": {
+              "properties": {
+                "family": {
+                  "const": "ooxml"
+                }
+              },
+              "required": [
+                "family"
+              ]
+            }
           },
-          "required": [
-            "outcome",
-            "refusal"
+          "oneOf": [
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "max_input_bytes",
+                        "format_disabled",
+                        "format_not_implemented_in_tree"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_uninspected"
+                }
+              }
+            },
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "const": "encrypted_archive"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_ooxml_encrypted"
+                }
+              }
+            },
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "const": "invalid_zip"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/posture_uninspected"
+                    },
+                    {
+                      "$ref": "#/$defs/posture_unencrypted"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "max_archive_entries",
+                        "missing_required_part",
+                        "invalid_ooxml_part_name",
+                        "max_decoded_stream_bytes",
+                        "max_total_decoded_bytes",
+                        "max_decompression_ratio",
+                        "max_object_depth",
+                        "invalid_xml",
+                        "max_blocks",
+                        "max_output_bytes"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_unencrypted"
+                }
+              }
+            },
+            {
+              "properties": {
+                "format": {
+                  "properties": {
+                    "kind": {
+                      "const": "pptx"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "const": "max_pages"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_unencrypted"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "properties": {
+            "format": {
+              "properties": {
+                "family": {
+                  "const": "pdf"
+                },
+                "kind": {
+                  "const": "pdf"
+                }
+              },
+              "required": [
+                "family",
+                "kind"
+              ]
+            }
+          },
+          "oneOf": [
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "max_input_bytes",
+                        "format_disabled",
+                        "format_not_implemented_in_tree",
+                        "invalid_pdf_header",
+                        "max_recovery_scan_bytes",
+                        "invalid_pdf_xref"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_uninspected"
+                }
+              }
+            },
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "const": "unsupported_security_handler"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_pdf_unsupported_handler"
+                }
+              }
+            },
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "const": "unsupported_encryption_revision"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_pdf_unsupported_revision"
+                }
+              }
+            },
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "const": "password_required"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "$ref": "#/$defs/posture_pdf_password_required"
+                }
+              }
+            },
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "max_objects",
+                        "max_object_depth",
+                        "cyclic_object_graph",
+                        "max_filter_chain_length",
+                        "max_decoded_stream_bytes",
+                        "max_total_decoded_bytes",
+                        "max_decompression_ratio",
+                        "unsupported_pdf_filter",
+                        "invalid_pdf_stream",
+                        "invalid_pdf_object"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/posture_uninspected"
+                    },
+                    {
+                      "$ref": "#/$defs/posture_unencrypted"
+                    },
+                    {
+                      "$ref": "#/$defs/posture_pdf_authenticated_encrypted"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "refusal": {
+                  "properties": {
+                    "code": {
+                      "enum": [
+                        "max_pages",
+                        "max_blocks",
+                        "max_output_bytes",
+                        "max_xobject_depth",
+                        "max_content_operators",
+                        "max_positioned_glyphs",
+                        "unsupported_pdf_writing_mode",
+                        "invalid_cmap",
+                        "coordinate_overflow"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ]
+                },
+                "security_posture": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/posture_unencrypted"
+                    },
+                    {
+                      "$ref": "#/$defs/posture_pdf_authenticated_encrypted"
+                    }
+                  ]
+                }
+              }
+            }
           ]
         }
       ]
-    },
-    {
-      "if": {
-        "properties": {
-          "outcome": {
-            "const": "refused"
-          },
-          "refusal": {
-            "oneOf": [
-              {
-                "properties": {
-                  "kind": {
-                    "const": "encrypted"
-                  }
-                },
-                "required": [
-                  "kind"
-                ]
-              },
-              {
-                "properties": {
-                  "code": {
-                    "const": "unsupported_security_handler"
-                  }
-                },
-                "required": [
-                  "code"
-                ]
-              }
-            ]
-          }
-        },
-        "required": [
-          "outcome",
-          "refusal"
-        ]
-      },
-      "then": {
-        "properties": {
-          "security_posture": {
-            "properties": {
-              "state": {
-                "const": "encrypted"
-              }
-            },
-            "required": [
-              "state"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "outcome": {
-            "const": "refused"
-          },
-          "refusal": {
-            "properties": {
-              "code": {
-                "enum": [
-                  "max_input_bytes",
-                  "unknown_format",
-                  "format_disabled",
-                  "format_not_implemented_in_tree",
-                  "invalid_pdf_header",
-                  "invalid_utf8",
-                  "max_recovery_scan_bytes",
-                  "invalid_pdf_xref"
-                ]
-              }
-            },
-            "required": [
-              "code"
-            ]
-          }
-        },
-        "required": [
-          "outcome",
-          "refusal"
-        ]
-      },
-      "then": {
-        "properties": {
-          "security_posture": {
-            "properties": {
-              "state": {
-                "const": "uninspected"
-              }
-            },
-            "required": [
-              "state"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "outcome": {
-            "const": "refused"
-          },
-          "refusal": {
-            "properties": {
-              "code": {
-                "enum": [
-                  "max_archive_entries",
-                  "missing_required_part",
-                  "invalid_ooxml_part_name",
-                  "invalid_xml"
-                ]
-              }
-            },
-            "required": [
-              "code"
-            ]
-          }
-        },
-        "required": [
-          "outcome",
-          "refusal"
-        ]
-      },
-      "then": {
-        "properties": {
-          "security_posture": {
-            "properties": {
-              "state": {
-                "const": "unencrypted"
-              }
-            },
-            "required": [
-              "state"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "outcome": {
-            "const": "refused"
-          },
-          "refusal": {
-            "properties": {
-              "code": {
-                "enum": [
-                  "max_pages",
-                  "max_blocks",
-                  "max_output_bytes",
-                  "max_xobject_depth",
-                  "max_content_operators",
-                  "max_positioned_glyphs",
-                  "unsupported_pdf_writing_mode",
-                  "invalid_cmap",
-                  "coordinate_overflow"
-                ]
-              }
-            },
-            "required": [
-              "code"
-            ]
-          }
-        },
-        "required": [
-          "outcome",
-          "refusal"
-        ]
-      },
-      "then": {
-        "properties": {
-          "security_posture": {
-            "properties": {
-              "state": {
-                "enum": [
-                  "unencrypted",
-                  "encrypted"
-                ]
-              }
-            },
-            "required": [
-              "state"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "outcome": {
-            "const": "refused"
-          },
-          "refusal": {
-            "properties": {
-              "code": {
-                "const": "invalid_zip"
-              }
-            },
-            "required": [
-              "code"
-            ]
-          }
-        },
-        "required": [
-          "outcome",
-          "refusal"
-        ]
-      },
-      "then": {
-        "properties": {
-          "security_posture": {
-            "properties": {
-              "state": {
-                "enum": [
-                  "uninspected",
-                  "unencrypted"
-                ]
-              }
-            },
-            "required": [
-              "state"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "format": {
-            "properties": {
-              "family": {
-                "enum": [
-                  "text",
-                  "unknown"
-                ]
-              }
-            },
-            "required": [
-              "family"
-            ]
-          }
-        },
-        "required": [
-          "format"
-        ]
-      },
-      "then": {
-        "properties": {
-          "security_posture": {
-            "properties": {
-              "state": {
-                "enum": [
-                  "uninspected",
-                  "unencrypted"
-                ]
-              }
-            },
-            "required": [
-              "state"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "format": {
-            "properties": {
-              "family": {
-                "const": "ooxml"
-              }
-            },
-            "required": [
-              "family"
-            ]
-          },
-          "security_posture": {
-            "properties": {
-              "state": {
-                "const": "encrypted"
-              }
-            },
-            "required": [
-              "state"
-            ]
-          }
-        },
-        "required": [
-          "format",
-          "security_posture"
-        ]
-      },
-      "then": {
-        "properties": {
-          "outcome": {
-            "const": "refused"
-          },
-          "refusal": {
-            "properties": {
-              "kind": {
-                "const": "encrypted"
-              },
-              "code": {
-                "const": "encrypted_archive"
-              }
-            },
-            "required": [
-              "kind",
-              "code"
-            ]
-          }
-        },
-        "required": [
-          "outcome",
-          "refusal"
-        ]
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "outcome": {
-            "const": "refused"
-          },
-          "security_posture": {
-            "properties": {
-              "state": {
-                "const": "encrypted"
-              }
-            },
-            "required": [
-              "state"
-            ]
-          },
-          "refusal": {
-            "properties": {
-              "code": {
-                "enum": [
-                  "max_pages",
-                  "max_blocks",
-                  "max_output_bytes",
-                  "max_xobject_depth",
-                  "max_content_operators",
-                  "max_positioned_glyphs",
-                  "unsupported_pdf_writing_mode",
-                  "invalid_cmap",
-                  "coordinate_overflow"
-                ]
-              }
-            },
-            "required": [
-              "code"
-            ]
-          }
-        },
-        "required": [
-          "outcome",
-          "security_posture",
-          "refusal"
-        ]
-      },
-      "then": {
-        "properties": {
-          "format": {
-            "properties": {
-              "family": {
-                "const": "pdf"
-              },
-              "kind": {
-                "const": "pdf"
-              }
-            },
-            "required": [
-              "family",
-              "kind"
-            ]
-          },
-          "security_posture": {
-            "properties": {
-              "handler": {
-                "const": "standard"
-              },
-              "revision": {
-                "type": "integer",
-                "enum": [
-                  2,
-                  3,
-                  4,
-                  5,
-                  6
-                ]
-              },
-              "empty_user_password": {
-                "const": true
-              }
-            },
-            "required": [
-              "state",
-              "handler",
-              "revision",
-              "empty_user_password",
-              "permissions_mask"
-            ]
-          }
-        }
-      }
     }
   ],
   "$defs": {
@@ -726,31 +701,176 @@
         }
       ]
     },
+    "posture_uninspected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "const": "uninspected"
+        }
+      }
+    },
+    "posture_unencrypted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "const": "unencrypted"
+        }
+      }
+    },
+    "posture_ooxml_encrypted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "handler"
+      ],
+      "properties": {
+        "state": {
+          "const": "encrypted"
+        },
+        "handler": {
+          "type": "string",
+          "enum": [
+            "ooxml-cfb",
+            "zip-crypto"
+          ]
+        }
+      }
+    },
+    "posture_pdf_unsupported_handler": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "handler"
+      ],
+      "properties": {
+        "state": {
+          "const": "encrypted"
+        },
+        "handler": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "not": {
+            "enum": [
+              "standard",
+              "ooxml-cfb",
+              "zip-crypto"
+            ]
+          }
+        }
+      }
+    },
+    "posture_pdf_unsupported_revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "handler"
+      ],
+      "properties": {
+        "state": {
+          "const": "encrypted"
+        },
+        "handler": {
+          "const": "standard"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "empty_user_password": {
+          "const": false
+        },
+        "permissions_mask": {
+          "$ref": "#/$defs/safe_int"
+        }
+      }
+    },
+    "posture_pdf_password_required": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "handler"
+      ],
+      "properties": {
+        "state": {
+          "const": "encrypted"
+        },
+        "handler": {
+          "const": "standard"
+        },
+        "revision": {
+          "type": "integer",
+          "enum": [
+            2,
+            3,
+            4,
+            5,
+            6
+          ]
+        },
+        "empty_user_password": {
+          "const": false
+        },
+        "permissions_mask": {
+          "$ref": "#/$defs/safe_int"
+        }
+      }
+    },
+    "posture_pdf_authenticated_encrypted": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "handler",
+        "revision",
+        "empty_user_password",
+        "permissions_mask"
+      ],
+      "properties": {
+        "state": {
+          "const": "encrypted"
+        },
+        "handler": {
+          "const": "standard"
+        },
+        "revision": {
+          "type": "integer",
+          "enum": [
+            2,
+            3,
+            4,
+            5,
+            6
+          ]
+        },
+        "empty_user_password": {
+          "const": true
+        },
+        "permissions_mask": {
+          "$ref": "#/$defs/safe_int"
+        }
+      }
+    },
     "security_posture": {
       "oneOf": [
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "state"
-          ],
-          "properties": {
-            "state": {
-              "const": "uninspected"
-            }
-          }
+          "$ref": "#/$defs/posture_uninspected"
         },
         {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "state"
-          ],
-          "properties": {
-            "state": {
-              "const": "unencrypted"
-            }
-          }
+          "$ref": "#/$defs/posture_unencrypted"
         },
         {
           "type": "object",

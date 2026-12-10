@@ -6,6 +6,7 @@ from __future__ import annotations
 import bisect
 import copy
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
@@ -302,12 +303,15 @@ def check_glyph_expansion_bound(scalars: str, component_count: int = 1, is_cmap:
 
 
 class CompactCMapTable:
-    """Compact sorted interval CMap representation (no per-code range expansion, <= 65536 records)."""
+    """Compact O(R log R) sweep-line compiled interval CMap table with O(log R) binary-search lookup (<= 65536 records)."""
 
     def __init__(self) -> None:
         self.record_count = 0
-        # Intervals keyed by byte_len: list of (lo, hi, prefix_scalars, last_scalar_or_None)
-        self.by_len: dict[int, list[tuple[int, int, str, int | None]]] = {1: [], 2: [], 3: [], 4: []}
+        self.build_steps = 0
+        self.last_lookup_steps = 0
+        self._raw_by_len: dict[int, list[tuple[int, int, str, int | None]]] = {1: [], 2: [], 3: [], 4: []}
+        self._compiled_by_len: dict[int, tuple[list[int], list[tuple[int, int, str, int | None]]]] = {}
+        self._dirty_lens: set[int] = set()
 
     def add_bfrange_string(self, src_lo_hex: str, src_hi_hex: str, dst_scalars: str) -> None:
         require(len(src_lo_hex) == len(src_hi_hex) and len(src_lo_hex) % 2 == 0, "malformed: invalid_cmap hex len")
@@ -323,28 +327,90 @@ class CompactCMapTable:
             entry = (lo, hi, "", None)
         else:
             entry = (lo, hi, dst_scalars[:-1], ord(dst_scalars[-1]))
-        # Last-definition-wins interval split without per-code expansion
-        updated: list[tuple[int, int, str, int | None]] = []
-        for e_lo, e_hi, e_pre, e_last in self.by_len[byte_len]:
-            if e_hi < lo or e_lo > hi:
-                updated.append((e_lo, e_hi, e_pre, e_last))
-            else:
-                if e_lo < lo:
-                    updated.append((e_lo, lo - 1, e_pre, e_last))
-                if e_hi > hi:
-                    shift = (hi + 1) - e_lo
-                    new_last = None if e_last is None else e_last + shift
-                    updated.append((hi + 1, e_hi, e_pre, new_last))
-        updated.append(entry)
-        updated.sort(key=lambda r: r[0])
-        self.by_len[byte_len] = updated
+        self._raw_by_len[byte_len].append(entry)
+        self._dirty_lens.add(byte_len)
+
+    def compile(self) -> None:
+        for byte_len in list(self._dirty_lens):
+            defs = self._raw_by_len[byte_len]
+            if not defs:
+                self._compiled_by_len[byte_len] = ([], [])
+                continue
+            events: list[tuple[int, int, int]] = []
+            for seq, (lo, hi, _, _) in enumerate(defs):
+                events.append((lo, 0, seq))
+                events.append((hi + 1, 1, seq))
+                self.build_steps += 2
+            events.sort(key=lambda e: e[0])
+            heap: list[int] = []
+            ended: set[int] = set()
+            intervals: list[tuple[int, int, str, int | None]] = []
+            i = 0
+            n_ev = len(events)
+            while i < n_ev:
+                pos = events[i][0]
+                while i < n_ev and events[i][0] == pos:
+                    _, kind, seq = events[i]
+                    if kind == 0:
+                        heapq.heappush(heap, -seq)
+                    else:
+                        ended.add(seq)
+                    self.build_steps += 1
+                    i += 1
+                while heap and (-heap[0]) in ended:
+                    heapq.heappop(heap)
+                    self.build_steps += 1
+                if i < n_ev and heap:
+                    next_pos = events[i][0]
+                    win_seq = -heap[0]
+                    d_lo, _, d_pre, d_last = defs[win_seq]
+                    seg_lo = pos
+                    seg_hi = next_pos - 1
+                    shifted_last = None if d_last is None else d_last + (seg_lo - d_lo)
+                    if (
+                        intervals
+                        and intervals[-1][1] + 1 == seg_lo
+                        and intervals[-1][2] == d_pre
+                        and (
+                            (intervals[-1][3] is None and shifted_last is None)
+                            or (
+                                intervals[-1][3] is not None
+                                and shifted_last is not None
+                                and intervals[-1][3] + (seg_lo - intervals[-1][0]) == shifted_last
+                            )
+                        )
+                    ):
+                        p_lo, _, p_pre, p_last = intervals[-1]
+                        intervals[-1] = (p_lo, seg_hi, p_pre, p_last)
+                    else:
+                        intervals.append((seg_lo, seg_hi, d_pre, shifted_last))
+            starts = [iv[0] for iv in intervals]
+            self._compiled_by_len[byte_len] = (starts, intervals)
+        self._dirty_lens.clear()
+
+    def interval_count(self, byte_len: int) -> int:
+        if self._dirty_lens:
+            self.compile()
+        return len(self._compiled_by_len.get(byte_len, ([], []))[1])
 
     def lookup(self, byte_len: int, code: int) -> str | None:
-        intervals = self.by_len.get(byte_len, [])
+        if self._dirty_lens:
+            self.compile()
+        starts, intervals = self._compiled_by_len.get(byte_len, ([], []))
         if not intervals:
+            self.last_lookup_steps = 0
             return None
-        starts = [r[0] for r in intervals]
-        idx = bisect.bisect_right(starts, code) - 1
+        lo_i, hi_i = 0, len(starts)
+        steps = 0
+        while lo_i < hi_i:
+            steps += 1
+            mid = (lo_i + hi_i) // 2
+            if code < starts[mid]:
+                hi_i = mid
+            else:
+                lo_i = mid + 1
+        self.last_lookup_steps = steps
+        idx = lo_i - 1
         if idx < 0:
             return None
         lo, hi, pre, last_cp = intervals[idx]
@@ -361,35 +427,90 @@ class CompactCMapTable:
 
 
 class CompactCIDWidthTable:
-    """Compact interval CID /W width table (no per-CID range expansion, <= 65536 records)."""
+    """Compact O(R log R) sweep-line compiled CID /W width table with O(log R) lookup (<= 65536 records)."""
 
     def __init__(self, default_w_scaled: int = 1000 * SCALE) -> None:
         self.default_w = default_w_scaled
         self.record_count = 0
-        self.intervals: list[tuple[int, int, int]] = []
+        self.build_steps = 0
+        self.last_lookup_steps = 0
+        self._raw_defs: list[tuple[int, int, int]] = []
+        self._starts: list[int] = []
+        self._intervals: list[tuple[int, int, int]] = []
+        self._dirty = False
 
     def add_range(self, c_first: int, c_last: int, w_scaled: int) -> None:
         require(0 <= c_first <= c_last <= 65_535, "malformed: invalid_pdf_object bad CID /W range")
         self.record_count += 1
         require(self.record_count <= 65_536, "malformed: invalid_pdf_object > 65536 CID /W records")
-        updated: list[tuple[int, int, int]] = []
-        for e_lo, e_hi, e_w in self.intervals:
-            if e_hi < c_first or e_lo > c_last:
-                updated.append((e_lo, e_hi, e_w))
-            else:
-                if e_lo < c_first:
-                    updated.append((e_lo, c_first - 1, e_w))
-                if e_hi > c_last:
-                    updated.append((c_last + 1, e_hi, e_w))
-        updated.append((c_first, c_last, w_scaled))
-        updated.sort(key=lambda r: r[0])
-        self.intervals = updated
+        self._raw_defs.append((c_first, c_last, w_scaled))
+        self._dirty = True
+
+    def compile(self) -> None:
+        if not self._dirty:
+            return
+        events: list[tuple[int, int, int]] = []
+        for seq, (lo, hi, _) in enumerate(self._raw_defs):
+            events.append((lo, 0, seq))
+            events.append((hi + 1, 1, seq))
+            self.build_steps += 2
+        events.sort(key=lambda e: e[0])
+        heap: list[int] = []
+        ended: set[int] = set()
+        intervals: list[tuple[int, int, int]] = []
+        i = 0
+        n_ev = len(events)
+        while i < n_ev:
+            pos = events[i][0]
+            while i < n_ev and events[i][0] == pos:
+                _, kind, seq = events[i]
+                if kind == 0:
+                    heapq.heappush(heap, -seq)
+                else:
+                    ended.add(seq)
+                self.build_steps += 1
+                i += 1
+            while heap and (-heap[0]) in ended:
+                heapq.heappop(heap)
+                self.build_steps += 1
+            if i < n_ev and heap:
+                next_pos = events[i][0]
+                win_w = self._raw_defs[-heap[0]][2]
+                seg_lo = pos
+                seg_hi = next_pos - 1
+                if intervals and intervals[-1][1] + 1 == seg_lo and intervals[-1][2] == win_w:
+                    intervals[-1] = (intervals[-1][0], seg_hi, win_w)
+                else:
+                    intervals.append((seg_lo, seg_hi, win_w))
+        self._intervals = intervals
+        self._starts = [iv[0] for iv in intervals]
+        self._dirty = False
+
+    @property
+    def intervals(self) -> list[tuple[int, int, int]]:
+        if self._dirty:
+            self.compile()
+        return self._intervals
 
     def lookup(self, cid: int) -> int:
-        starts = [r[0] for r in self.intervals]
-        idx = bisect.bisect_right(starts, cid) - 1
-        if idx >= 0 and self.intervals[idx][0] <= cid <= self.intervals[idx][1]:
-            return self.intervals[idx][2]
+        if self._dirty:
+            self.compile()
+        if not self._intervals:
+            self.last_lookup_steps = 0
+            return self.default_w
+        lo_i, hi_i = 0, len(self._starts)
+        steps = 0
+        while lo_i < hi_i:
+            steps += 1
+            mid = (lo_i + hi_i) // 2
+            if cid < self._starts[mid]:
+                hi_i = mid
+            else:
+                lo_i = mid + 1
+        self.last_lookup_steps = steps
+        idx = lo_i - 1
+        if idx >= 0 and self._intervals[idx][0] <= cid <= self._intervals[idx][1]:
+            return self._intervals[idx][2]
         return self.default_w
 
 
@@ -544,7 +665,8 @@ def decode_xlsx_row_xml(row_xml: str, shared_strings: list[str] | None = None) -
 
 def normalize_ooxml_part_target(base_dir: str, target: str) -> str:
     require("\\" not in target and target != "", f"malformed: invalid_ooxml_part_name ({target!r})")
-    joined = target.lstrip("/") if target.startswith("/") else f"{base_dir.rstrip('/')}/{target}"
+    # Remove at most ONE leading root-anchor slash so "//..." fails empty-segment validation
+    joined = target[1:] if target.startswith("/") else f"{base_dir.rstrip('/')}/{target}"
     stack: list[str] = []
     for seg in joined.split("/"):
         require(seg != "", f"malformed: invalid_ooxml_part_name empty segment ({target!r})")
@@ -560,6 +682,21 @@ def normalize_ooxml_part_target(base_dir: str, target: str) -> str:
     require(norm.startswith(base_prefix), f"malformed: invalid_ooxml_part_name escaped {base_prefix!r} -> {norm!r}")
     require(1 <= len(norm.encode("utf-8")) <= 512, "malformed: invalid_ooxml_part_name > 512 UTF-8 bytes")
     return norm
+
+
+def check_normalized_ooxml_part(part: str, required_prefix: str, label: str) -> None:
+    part_bytes = len(part.encode("utf-8"))
+    require(1 <= part_bytes <= 512, f"{label}: loc.part UTF-8 bytes {part_bytes} out of 1..512")
+    require(
+        "\\" not in part and not part.startswith("/") and not part.endswith("/"),
+        f"{label}: unnormalized loc.part {part!r}",
+    )
+    segs = part.split("/")
+    require(
+        all(s not in ("", ".", "..") for s in segs),
+        f"{label}: loc.part contains empty or dot/dotdot segment: {part!r}",
+    )
+    require(part.startswith(required_prefix), f"{label}: loc.part {part!r} outside {required_prefix!r}")
 
 
 def decode_docx_paragraph_xml(p_xml: str) -> str | None:
@@ -757,7 +894,7 @@ def verify_fixed_point_geometry_vectors() -> None:
     trm_right = mat_mul(m_glyph, mat_mul(tm, ctm))
     require(trm_left[0] == 1_920_005 and trm_right[0] == 1_920_000, "non-identity association discriminator failed")
 
-    # 4. Fractional font metric, rotated/scaled Type3 FontMatrix glyph advance vs independent text-space TJ adjustment
+    # 4. Fractional font metric, rotated/scaled Type3 FontMatrix glyph advance, nonzero fe/ff translation, vs text-space TJ
     m_font_type3 = (2_000_000, 1_000_000, -1_000_000, 2_000_000, 0, 0)  # FontMatrix [0.002, 0.001, -0.001, 0.002, 0, 0]
     glyph_adv, tj_adv = compute_glyph_and_tj_advance_upt(
         w_scaled=500_250_000,
@@ -770,6 +907,17 @@ def verify_fixed_point_geometry_vectors() -> None:
     )
     require(glyph_adv == (12_006_000, 6_003_000), f"Type3 rotated glyph advance mismatch: {glyph_adv}")
     require(tj_adv == (-6_000_000, 0), f"Type3 TJ text-space adjustment must be (-6pt, 0pt), got {tj_adv}")
+    # Type3 nonzero translation FontMatrix=[0.001, 0, 0, 0.001, 0.01, 0] -> M_font_norm=[1_000_000, 0, 0, 1_000_000, 10_000, 0]
+    # At Tfs=12pt, glyph origin (0, 0) maps to 0.12pt = 120_000 upt (120 mpt), NOT 120pt!
+    m_font_trans = (1_000_000, 0, 0, 1_000_000, 10_000, 0)
+    m_text_12 = (12_000_000, 0, 0, 12_000_000, 0, 0)
+    ident_m = (1_000_000, 0, 0, 1_000_000, 0, 0)
+    trm_trans = mat_mul(mat_mul(mat_mul(m_font_trans, m_text_12), ident_m), ident_m)
+    gx0_upt, gy0_upt = transform_pt(0, 0, trm_trans)
+    require(
+        (gx0_upt, gy0_upt, round_div(gx0_upt, 1000)) == (120_000, 0, 120),
+        f"Type3 FontMatrix fe/ff translation must preserve 1-unit text space (expected 120_000 upt, got {gx0_upt})",
+    )
 
     # 5. /UserUnit scaling vector (612 x 792 with /UserUnit 2 -> 1224pt x 1584pt; max 75000.0 = 75_000_000_000)
     scaled_box, ctm_u2 = apply_user_unit((0, 0, 612_000_000, 792_000_000), 2_000_000)
@@ -844,7 +992,7 @@ def verify_fixed_point_geometry_vectors() -> None:
     )
     cmap_tbl = CompactCMapTable()
     cmap_tbl.add_bfrange_string("00000000", "7FFFFFFF", "\u0000")
-    require(len(cmap_tbl.by_len[4]) == 1, "bfrange must store 1 compact interval without per-code expansion")
+    require(cmap_tbl.interval_count(4) == 1, "bfrange must store 1 compact interval without per-code expansion")
     require(cmap_tbl.lookup(4, 0x0041) == "A", "compact bfrange lookup failed")
     cmap_tbl.add_bfrange_string("00000041", "00000041", "Z")
     require(cmap_tbl.lookup(4, 0x0041) == "Z" and cmap_tbl.lookup(4, 0x0042) == "B", "bfrange overlap precedence failed")
@@ -860,6 +1008,31 @@ def verify_fixed_point_geometry_vectors() -> None:
         lambda: cmap_tbl.add_bfrange_string("0000000000", "0000000001", "A"),
         ">4-byte CMap hex code rejected",
     )
+    # O(R log R) construction & O(log R) lookup operation-count bounds across 4096 disjoint + overlapping ranges
+    perf_cmap = CompactCMapTable()
+    for r_i in range(4096):
+        lo_code = r_i * 4
+        hi_code = lo_code + 2
+        perf_cmap.add_bfrange_string(f"{lo_code:04X}", f"{hi_code:04X}", "A")
+    perf_cmap.compile()
+    require(
+        perf_cmap.build_steps <= 4096 * 12,
+        f"CMap sweep-line build exceeded O(R log R) step budget: {perf_cmap.build_steps}",
+    )
+    for q_i in range(0, 16384, 17):
+        _ = perf_cmap.lookup(2, q_i)
+        require(
+            perf_cmap.last_lookup_steps <= 15,
+            f"CMap lookup exceeded O(log R) comparisons ({perf_cmap.last_lookup_steps} > 15)",
+        )
+    overflow_cmap = CompactCMapTable()
+    for r_i in range(65_536):
+        overflow_cmap.add_bfrange_string(f"{r_i:04X}", f"{r_i:04X}", "A")
+    assert_semantic_failure(
+        lambda: overflow_cmap.add_bfrange_string("0000", "0000", "B"),
+        "CMap > 65536 records rejected before compilation",
+    )
+
     cid_w_tbl = CompactCIDWidthTable()
     cid_w_tbl.add_range(0, 65_535, 600 * SCALE)
     require(len(cid_w_tbl.intervals) == 1 and cid_w_tbl.lookup(12_345) == 600 * SCALE, "compact CID /W lookup failed")
@@ -872,6 +1045,27 @@ def verify_fixed_point_geometry_vectors() -> None:
     assert_semantic_failure(
         lambda: cid_w_tbl.add_range(0, 65_536, 600 * SCALE),
         "CID /W range > 65535 rejected",
+    )
+    perf_cid = CompactCIDWidthTable()
+    for r_i in range(4096):
+        perf_cid.add_range(r_i * 4, r_i * 4 + 2, 500 * SCALE)
+    perf_cid.compile()
+    require(
+        perf_cid.build_steps <= 4096 * 12,
+        f"CID /W sweep-line build exceeded O(R log R) step budget: {perf_cid.build_steps}",
+    )
+    for q_i in range(0, 16384, 17):
+        _ = perf_cid.lookup(q_i)
+        require(
+            perf_cid.last_lookup_steps <= 15,
+            f"CID /W lookup exceeded O(log R) comparisons ({perf_cid.last_lookup_steps} > 15)",
+        )
+    overflow_cid = CompactCIDWidthTable()
+    for r_i in range(65_536):
+        overflow_cid.add_range(r_i, r_i, 500 * SCALE)
+    assert_semantic_failure(
+        lambda: overflow_cid.add_range(0, 0, 600 * SCALE),
+        "CID /W > 65536 records rejected before compilation",
     )
 
     # 9. Zero-width combining mark + overlapping wide-glyph box space-midpoint binary search
@@ -963,6 +1157,18 @@ def verify_fixed_point_geometry_vectors() -> None:
     assert_semantic_failure(
         lambda: normalize_ooxml_part_target("xl", "worksheets\\sheet1.xml"),
         "OOXML Target containing backslash rejected",
+    )
+    assert_semantic_failure(
+        lambda: normalize_ooxml_part_target("xl", "//xl/worksheets/sheet1.xml"),
+        "OOXML XLSX Target with double leading slash rejected",
+    )
+    assert_semantic_failure(
+        lambda: normalize_ooxml_part_target("ppt", "//ppt/slides/slide2.xml"),
+        "OOXML PPTX Target with double leading slash rejected",
+    )
+    assert_semantic_failure(
+        lambda: normalize_ooxml_part_target("xl", "worksheets/sheet1.xml/"),
+        "OOXML Target with trailing slash rejected",
     )
     xml_64 = "".join(f"<e{i}>" for i in range(64)) + "ok" + "".join(f"</e{i}>" for i in reversed(range(64)))
     xml_65 = "".join(f"<e{i}>" for i in range(65)) + "deep" + "".join(f"</e{i}>" for i in reversed(range(65)))
@@ -1077,6 +1283,12 @@ def check_document_invariants(
     parent_to_children: dict[str, list[str]] = {}
     current_open_container: str | None = None
     last_container_page = 0
+    last_xlsx_sheet_idx = -1
+    last_xlsx_row_1based = 0
+    xlsx_sheet_meta: dict[int, tuple[str, str]] = {}
+    xlsx_seen_parts: set[str] = set()
+    pptx_slide_para_counts: dict[str, int] = {}
+    last_text_start_line = 0
 
     for blk in blocks:
         bid = str(blk["id"])
@@ -1089,7 +1301,9 @@ def check_document_invariants(
             part_bytes = len(str(loc["part"]).encode("utf-8"))
             require(1 <= part_bytes <= 512, f"{label}:{bid}: loc.part UTF-8 bytes {part_bytes} > 512")
         if "sheet_name" in loc:
-            sname_bytes = len(str(loc["sheet_name"]).encode("utf-8"))
+            sname_str = str(loc["sheet_name"])
+            check_allowed_scalars(sname_str, f"{label}:{bid}:sheet_name")
+            sname_bytes = len(sname_str.encode("utf-8"))
             require(1 <= sname_bytes <= 256, f"{label}:{bid}: loc.sheet_name UTF-8 bytes {sname_bytes} > 256")
         if loc["kind"] == "pdf:locator":
             check_bbox(loc["bbox_mpt"], f"{label}:{bid}")  # type: ignore[arg-type]
@@ -1107,8 +1321,11 @@ def check_document_invariants(
                 require(loc["page"] == pnum, f"{label}:{bid}: loc.page {loc['page']} != {pnum}")
             elif bkind == "pptx:slide":
                 require(loc["slide"] == pnum, f"{label}:{bid}: loc.slide {loc['slide']} != {pnum}")
+                check_normalized_ooxml_part(str(loc["part"]), "ppt/", f"{label}:{bid}")
+                pptx_slide_para_counts[bid] = 0
         else:
             require(bkind in allowed_leaves, f"{label}:{bid}: leaf kind {bkind} forbidden for {expected_format_kind}")
+            leaf_idx = len(leaves)
             leaves.append(blk)
             if paginated:
                 pid = str(blk["parent"])
@@ -1120,10 +1337,67 @@ def check_document_invariants(
                 pnum = int(pid[1:])
                 if bkind == "pdf:line":
                     require(loc["page"] == pnum, f"{label}:{bid}: loc.page {loc['page']} != parent {pid}")
+                    p_meta = pages_by_num[pnum]
+                    bx0, by0, bx1, by1 = loc["bbox_mpt"]  # type: ignore[misc]
+                    require(
+                        bx1 >= 0 and bx0 <= p_meta["width_mpt"] and by1 >= 0 and by0 <= p_meta["height_mpt"],
+                        f"{label}:{bid}: pdf:line bbox {loc['bbox_mpt']} has zero intersection with page box",
+                    )
                 elif bkind == "pptx:paragraph":
                     require(loc["slide"] == pnum, f"{label}:{bid}: loc.slide {loc['slide']} != parent {pid}")
+                    check_normalized_ooxml_part(str(loc["part"]), "ppt/", f"{label}:{bid}")
+                    parent_part = str(containers[pid]["loc"]["part"])  # type: ignore[index]
+                    require(
+                        loc["part"] == parent_part,
+                        f"{label}:{bid}: pptx:paragraph part {loc['part']!r} != slide container part {parent_part!r}",
+                    )
+                    exp_p_idx = pptx_slide_para_counts[pid]
+                    require(
+                        loc["paragraph_index"] == exp_p_idx,
+                        f"{label}:{bid}: pptx paragraph_index {loc['paragraph_index']} != expected {exp_p_idx}",
+                    )
+                    pptx_slide_para_counts[pid] = exp_p_idx + 1
 
-            if bkind == "xlsx:row":
+            elif bkind == "xml:text":
+                require(
+                    loc["index"] == leaf_idx,
+                    f"{label}:{bid}: xml:locator.index {loc['index']} != emitted leaf index {leaf_idx}",
+                )
+
+            elif bkind == "docx:paragraph":
+                require(
+                    loc["part"] == "word/document.xml",
+                    f"{label}:{bid}: docx:locator.part {loc['part']!r} != 'word/document.xml'",
+                )
+                require(
+                    loc["paragraph_index"] == leaf_idx,
+                    f"{label}:{bid}: docx paragraph_index {loc['paragraph_index']} != emitted leaf index {leaf_idx}",
+                )
+
+            elif bkind == "xlsx:row":
+                part_str = str(loc["part"])
+                sname_str = str(loc["sheet_name"])
+                s_idx = int(loc["sheet_index"])  # type: ignore[arg-type]
+                r_1b = int(loc["row_1based"])  # type: ignore[arg-type]
+                check_normalized_ooxml_part(part_str, "xl/", f"{label}:{bid}")
+                require(s_idx >= 0 and s_idx >= last_xlsx_sheet_idx, f"{label}:{bid}: decreasing sheet_index {s_idx}")
+                if s_idx > last_xlsx_sheet_idx:
+                    require(part_str not in xlsx_seen_parts, f"{label}:{bid}: duplicate worksheet part {part_str!r} across sheets")
+                    xlsx_seen_parts.add(part_str)
+                    xlsx_sheet_meta[s_idx] = (part_str, sname_str)
+                    last_xlsx_sheet_idx = s_idx
+                    last_xlsx_row_1based = 0
+                else:
+                    require(
+                        xlsx_sheet_meta[s_idx] == (part_str, sname_str),
+                        f"{label}:{bid}: inconsistent (part, sheet_name) within sheet_index={s_idx}",
+                    )
+                require(
+                    r_1b >= 1 and r_1b > last_xlsx_row_1based,
+                    f"{label}:{bid}: non-increasing XLSX row_1based {r_1b} after {last_xlsx_row_1based}",
+                )
+                last_xlsx_row_1based = r_1b
+
                 cells: list[str] = blk["cells"]  # type: ignore[assignment]
                 for c_idx, cell_val in enumerate(cells):
                     check_allowed_scalars(cell_val, f"{label}:{bid}:cell[{c_idx}]", forbid_tab_lf=True)
@@ -1139,6 +1413,13 @@ def check_document_invariants(
                     blk["text"] == "\t".join(cells),
                     f"{label}:{bid}: xlsx:row text != tab-joined cells",
                 )
+
+            elif loc["kind"] == "text:locator":
+                s_line = int(loc["start_line"])  # type: ignore[arg-type]
+                require(s_line >= 1 and s_line >= last_text_start_line, f"{label}:{bid}: decreasing text start_line {s_line}")
+                if "end_line" in loc:
+                    require(int(loc["end_line"]) >= s_line, f"{label}:{bid}: end_line < start_line")  # type: ignore[arg-type]
+                last_text_start_line = s_line
 
     cursor = 0
     for idx, leaf in enumerate(leaves):
@@ -1417,35 +1698,31 @@ def check_ok_bundle_semantics(
         check_document_invariants(doc, fmt_kind, f"{stem}.document.json", cutoff_cause=resolved_cause)
 
 
-UNINSPECTED_REQUIRED_CODES = frozenset(
+PDF_UNINSPECTED_ONLY_CODES = frozenset(
     {
         "max_input_bytes",
-        "unknown_format",
         "format_disabled",
         "format_not_implemented_in_tree",
         "invalid_pdf_header",
-        "invalid_utf8",
         "max_recovery_scan_bytes",
         "invalid_pdf_xref",
     }
 )
-ENCRYPTED_REQUIRED_CODES = frozenset(
+PDF_DUAL_PHASE_CODES = frozenset(
     {
-        "password_required",
-        "unsupported_encryption_revision",
-        "encrypted_archive",
-        "unsupported_security_handler",
+        "max_objects",
+        "max_object_depth",
+        "cyclic_object_graph",
+        "max_filter_chain_length",
+        "max_decoded_stream_bytes",
+        "max_total_decoded_bytes",
+        "max_decompression_ratio",
+        "unsupported_pdf_filter",
+        "invalid_pdf_stream",
+        "invalid_pdf_object",
     }
 )
-UNENCRYPTED_REQUIRED_CODES = frozenset(
-    {
-        "max_archive_entries",
-        "missing_required_part",
-        "invalid_ooxml_part_name",
-        "invalid_xml",
-    }
-)
-POST_SECURITY_GATE_CODES = frozenset(
+PDF_PHASE5_ONLY_CODES = frozenset(
     {
         "max_pages",
         "max_blocks",
@@ -1458,6 +1735,53 @@ POST_SECURITY_GATE_CODES = frozenset(
         "coordinate_overflow",
     }
 )
+OOXML_UNINSPECTED_ONLY_CODES = frozenset(
+    {
+        "max_input_bytes",
+        "format_disabled",
+        "format_not_implemented_in_tree",
+    }
+)
+OOXML_UNENCRYPTED_ONLY_CODES = frozenset(
+    {
+        "max_archive_entries",
+        "missing_required_part",
+        "invalid_ooxml_part_name",
+        "max_decoded_stream_bytes",
+        "max_total_decoded_bytes",
+        "max_decompression_ratio",
+        "max_object_depth",
+        "invalid_xml",
+        "max_blocks",
+        "max_output_bytes",
+    }
+)
+TEXT_UNINSPECTED_ONLY_CODES = frozenset(
+    {
+        "max_input_bytes",
+        "format_disabled",
+        "format_not_implemented_in_tree",
+        "invalid_utf8",
+    }
+)
+TEXT_UNENCRYPTED_ONLY_CODES = frozenset(
+    {
+        "max_object_depth",
+        "max_blocks",
+        "max_output_bytes",
+    }
+)
+
+
+def _require_authenticated_pdf_posture(stem: str, posture: dict[str, object]) -> None:
+    require(
+        posture.get("state") == "encrypted"
+        and posture.get("handler") == "standard"
+        and posture.get("revision") in (2, 3, 4, 5, 6)
+        and posture.get("empty_user_password") is True
+        and is_exact_int(posture.get("permissions_mask")),
+        f"{stem}: post-auth encrypted PDF receipt requires standard R2-R6, empty_user_password=true, and permissions_mask: {posture}",
+    )
 
 
 def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: dict[str, object]) -> None:
@@ -1479,39 +1803,87 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
             f"{stem}: refusal ({kind}:{code}) violates Phase-1 max_input_bytes precedence ({input_bytes} > {budgets['max_input_bytes']})",
         )
 
-    # Mandatory refusal-phase to security_posture coupling
+    # Complete (format.family/kind, refusal.code, security_posture.state, handler) matrix
     posture: dict[str, object] = rec["security_posture"]  # type: ignore[assignment]
     state = str(posture["state"])
     fmt: dict[str, object] = rec["format"]  # type: ignore[assignment]
     fmt_family = str(fmt["family"])
+    fmt_kind = str(fmt["kind"])
 
-    if fmt_family in ("text", "unknown"):
-        require(state in ("uninspected", "unencrypted"), f"{stem}: {fmt_family} receipt cannot have state={state!r}")
-    if fmt_family == "ooxml" and state == "encrypted":
-        require(code == "encrypted_archive", f"{stem}: encrypted ooxml refusal must be encrypted_archive, got {code!r}")
-
-    if code in UNINSPECTED_REQUIRED_CODES:
-        require(state == "uninspected", f"{stem}: refusal {code!r} requires security_posture.state='uninspected', got {state!r}")
-    elif kind == "encrypted" or code in ENCRYPTED_REQUIRED_CODES:
-        require(state == "encrypted", f"{stem}: refusal {code!r} requires security_posture.state='encrypted', got {state!r}")
-    elif code in UNENCRYPTED_REQUIRED_CODES:
-        require(state == "unencrypted", f"{stem}: refusal {code!r} requires security_posture.state='unencrypted', got {state!r}")
-    elif code in POST_SECURITY_GATE_CODES:
+    if fmt_family == "unknown":
         require(
-            state in ("unencrypted", "encrypted"),
-            f"{stem}: post-gate refusal {code!r} forbids security_posture.state='uninspected'",
+            code in ("max_input_bytes", "unknown_format") and state == "uninspected" and set(posture.keys()) == {"state"},
+            f"{stem}: unknown format refusal must be max_input_bytes/unknown_format with uninspected posture",
         )
-        if state == "encrypted":
+    elif fmt_family == "text":
+        if code in TEXT_UNINSPECTED_ONLY_CODES:
+            require(state == "uninspected" and set(posture.keys()) == {"state"}, f"{stem}: text {code!r} requires uninspected")
+        elif code in TEXT_UNENCRYPTED_ONLY_CODES or (fmt_kind == "xml" and code == "invalid_xml"):
+            require(state == "unencrypted" and set(posture.keys()) == {"state"}, f"{stem}: text {code!r} requires unencrypted")
+        else:
+            raise ControlFailure(f"{stem}: refusal code {code!r} forbidden for text format {fmt_kind!r}")
+    elif fmt_family == "ooxml":
+        if code in OOXML_UNINSPECTED_ONLY_CODES:
+            require(state == "uninspected" and set(posture.keys()) == {"state"}, f"{stem}: ooxml {code!r} requires uninspected")
+        elif code == "encrypted_archive":
             require(
-                fmt_family == "pdf"
-                and posture.get("handler") == "standard"
-                and posture.get("revision") in (2, 3, 4, 5, 6)
-                and posture.get("empty_user_password") is True
-                and is_exact_int(posture.get("permissions_mask")),
-                f"{stem}: encrypted Phase-5 refusal requires PDF Standard R2-R6 with empty_user_password=true",
+                state == "encrypted"
+                and posture.get("handler") in ("ooxml-cfb", "zip-crypto")
+                and set(posture.keys()) == {"state", "handler"},
+                f"{stem}: ooxml encrypted_archive requires ooxml-cfb or zip-crypto handler without PDF fields: {posture}",
             )
-    elif code == "invalid_zip":
-        require(state in ("uninspected", "unencrypted"), f"{stem}: invalid_zip forbids state='encrypted'")
+        elif code == "invalid_zip":
+            require(
+                state in ("uninspected", "unencrypted") and set(posture.keys()) == {"state"},
+                f"{stem}: ooxml invalid_zip requires uninspected or unencrypted posture",
+            )
+        elif code in OOXML_UNENCRYPTED_ONLY_CODES or (fmt_kind == "pptx" and code == "max_pages"):
+            require(state == "unencrypted" and set(posture.keys()) == {"state"}, f"{stem}: ooxml {code!r} requires unencrypted")
+        else:
+            raise ControlFailure(f"{stem}: refusal code {code!r} forbidden for ooxml format {fmt_kind!r}")
+    elif fmt_family == "pdf":
+        if code in PDF_UNINSPECTED_ONLY_CODES:
+            require(state == "uninspected" and set(posture.keys()) == {"state"}, f"{stem}: pdf {code!r} requires uninspected")
+        elif code == "unsupported_security_handler":
+            require(
+                state == "encrypted"
+                and isinstance(posture.get("handler"), str)
+                and posture["handler"] not in ("standard", "ooxml-cfb", "zip-crypto")
+                and set(posture.keys()) == {"state", "handler"},
+                f"{stem}: pdf unsupported_security_handler requires non-standard/non-ooxml handler: {posture}",
+            )
+        elif code == "unsupported_encryption_revision":
+            require(
+                state == "encrypted"
+                and posture.get("handler") == "standard"
+                and posture.get("empty_user_password", False) is False,
+                f"{stem}: pdf unsupported_encryption_revision requires handler='standard' and empty_user_password!=true",
+            )
+        elif code == "password_required":
+            rev_ok = "revision" not in posture or posture["revision"] in (2, 3, 4, 5, 6)
+            require(
+                state == "encrypted"
+                and posture.get("handler") == "standard"
+                and rev_ok
+                and posture.get("empty_user_password", False) is False,
+                f"{stem}: pdf password_required requires handler='standard', revision in 2..6, and empty_user_password!=true",
+            )
+        elif code in PDF_DUAL_PHASE_CODES:
+            if state in ("uninspected", "unencrypted"):
+                require(set(posture.keys()) == {"state"}, f"{stem}: extra posture fields on {state}")
+            else:
+                _require_authenticated_pdf_posture(stem, posture)
+        elif code in PDF_PHASE5_ONLY_CODES:
+            if state == "unencrypted":
+                require(set(posture.keys()) == {"state"}, f"{stem}: extra posture fields on unencrypted")
+            elif state == "encrypted":
+                _require_authenticated_pdf_posture(stem, posture)
+            else:
+                raise ControlFailure(f"{stem}: pdf Phase-5 refusal {code!r} forbids state='uninspected'")
+        else:
+            raise ControlFailure(f"{stem}: refusal code {code!r} forbidden for pdf format")
+    else:
+        raise ControlFailure(f"{stem}: unknown format family {fmt_family!r}")
 
     if kind == "limit_exceeded":
         expected_budget = budgets[code]
@@ -1812,6 +2184,104 @@ def main() -> None:
         lambda: check_document_invariants(bad_xlsx_utf8, "xlsx", "xlsx-sheet-name-utf8-overflow"),
         "sheet_name exceeding 256 UTF-8 bytes",
     )
+    # Format-specific locator & ordering negative controls across XLSX, DOCX, XML, and PPTX
+    bad_xlsx_rows = copy.deepcopy(ex6_doc)
+    bad_xlsx_rows["blocks"][0]["loc"]["row_1based"] = 3  # type: ignore[index]
+    bad_xlsx_rows["blocks"][1]["loc"]["row_1based"] = 1  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_xlsx_rows, "xlsx", "xlsx-decreasing-row-1based"),
+        "xlsx decreasing row_1based (3, 1, 4)",
+    )
+    bad_xlsx_part = copy.deepcopy(ex6_doc)
+    bad_xlsx_part["blocks"][0]["loc"]["part"] = "../outside.xml"  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_xlsx_part, "xlsx", "xlsx-escaping-loc-part"),
+        "xlsx loc.part escaping xl/",
+    )
+    bad_xlsx_sheet_order = copy.deepcopy(ex6_doc)
+    bad_xlsx_sheet_order["blocks"][0]["loc"]["sheet_index"] = 1  # type: ignore[index]
+    bad_xlsx_sheet_order["blocks"][1]["loc"]["sheet_index"] = 0  # type: ignore[index]
+    bad_xlsx_sheet_order["blocks"][1]["loc"]["part"] = "xl/worksheets/sheet2.xml"  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_xlsx_sheet_order, "xlsx", "xlsx-decreasing-sheet-index"),
+        "xlsx decreasing sheet_index",
+    )
+    bad_xml_loc = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": "Hello",
+        "blocks": [
+            {
+                "id": "b0",
+                "kind": "xml:text",
+                "text": "Hello",
+                "doc_text_range": {"start_byte": 0, "end_byte": 5},
+                "loc": {"kind": "xml:locator", "index": 42},
+            }
+        ],
+    }
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_xml_loc, "xml", "xml-nonmonotonic-index"),
+        "xml:locator.index=42 on b0",
+    )
+    for bad_docx_part, bad_docx_idx in (("word/header1.xml", 0), ("word/document.xml", 42)):
+        bad_docx_doc = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "complete", "reasons": []},
+            "text": "Para",
+            "blocks": [
+                {
+                    "id": "b0",
+                    "kind": "docx:paragraph",
+                    "text": "Para",
+                    "doc_text_range": {"start_byte": 0, "end_byte": 4},
+                    "loc": {"kind": "docx:locator", "part": bad_docx_part, "paragraph_index": bad_docx_idx},
+                }
+            ],
+        }
+        assert_semantic_failure(
+            lambda d=bad_docx_doc: check_document_invariants(d, "docx", "docx-bad-locator"),
+            f"docx invalid locator ({bad_docx_part}, {bad_docx_idx})",
+        )
+    bad_pptx_loc = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": "Slide",
+        "pages": [
+            {
+                "page": 1,
+                "width_mpt": 960000,
+                "height_mpt": 540000,
+                "rotation_deg": 0,
+                "line_count": 1,
+                "utf8_bytes": 5,
+                "scalar_count": 5,
+                "image_count": 0,
+                "unmapped_glyph_count": 0,
+            }
+        ],
+        "blocks": [
+            {
+                "id": "p1",
+                "kind": "pptx:slide",
+                "doc_text_range": {"start_byte": 0, "end_byte": 5},
+                "children": ["b0"],
+                "loc": {"kind": "pptx:locator", "part": "ppt/slides/slide1.xml", "slide": 1},
+            },
+            {
+                "id": "b0",
+                "kind": "pptx:paragraph",
+                "parent": "p1",
+                "text": "Slide",
+                "doc_text_range": {"start_byte": 0, "end_byte": 5},
+                "loc": {"kind": "pptx:locator", "part": "ppt/slides/slide1.xml", "slide": 1, "paragraph_index": 42},
+            },
+        ],
+    }
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_pptx_loc, "pptx", "pptx-nonmonotonic-para-idx"),
+        "pptx:paragraph non-zero starting paragraph_index=42",
+    )
 
     # N11: Coverage profile mutations + max_pages=1 completed image-only & max_pages=0 prefix-gap controls
     ex2_subj = str(ex2_cov["subject"]["subject_uri"])  # type: ignore[index]
@@ -1925,15 +2395,17 @@ def main() -> None:
         "limit_truncated outcome=ok when effective output_overflow='refuse'",
     )
 
-    # N13: Receipt format coupling, Phase-1 refusal precedence across all refusal kinds, & refusal-phase security_posture coupling
+    # N13: Receipt format coupling, Phase-1 refusal precedence across all refusal kinds, & complete format/code/state/handler matrix
     ex4_rec = read_json(EXAMPLES / "ex4-early-input-refusal.receipt.json")
     ex4_lim = read_json(EXAMPLES / "ex4-early-input-refusal.limits.json")
-    for over_input_refusal, posture in (
-        ({"kind": "unsupported", "code": "unknown_format"}, {"state": "uninspected"}),
-        ({"kind": "malformed", "code": "invalid_pdf_header"}, {"state": "uninspected"}),
-        ({"kind": "encrypted", "code": "password_required"}, {"state": "encrypted", "handler": "standard"}),
+    for over_input_fmt, over_input_refusal, posture in (
+        ({"family": "unknown", "kind": "unknown"}, {"kind": "unsupported", "code": "unknown_format"}, {"state": "uninspected"}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "unsupported", "code": "format_disabled"}, {"state": "uninspected"}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "malformed", "code": "invalid_pdf_header"}, {"state": "uninspected"}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "encrypted", "code": "password_required"}, {"state": "encrypted", "handler": "standard"}),
     ):
         bad_ex4 = copy.deepcopy(ex4_rec)
+        bad_ex4["format"] = over_input_fmt
         bad_ex4["refusal"] = over_input_refusal
         bad_ex4["security_posture"] = posture
         assert_semantic_failure(
@@ -1942,16 +2414,17 @@ def main() -> None:
         )
 
     # Phase 1 / Phase 2 / Phase 3 refusals claiming unencrypted or encrypted posture must fail BOTH schema and semantic checks
-    for early_refusal in (
-        {"kind": "limit_exceeded", "code": "max_input_bytes", "budget": 1024},
-        {"kind": "unsupported", "code": "unknown_format"},
-        {"kind": "malformed", "code": "invalid_pdf_header"},
+    for early_fmt, early_refusal in (
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "limit_exceeded", "code": "max_input_bytes", "budget": 1024}),
+        ({"family": "unknown", "kind": "unknown"}, {"kind": "unsupported", "code": "unknown_format"}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "malformed", "code": "invalid_pdf_header"}),
     ):
         for bad_posture in (
             {"state": "unencrypted"},
             {"state": "encrypted", "handler": "standard"},
         ):
             bad_early = copy.deepcopy(ex4_rec)
+            bad_early["format"] = early_fmt
             bad_early["input_bytes"] = 2048 if early_refusal["code"] == "max_input_bytes" else 512
             bad_early["refusal"] = early_refusal
             bad_early["security_posture"] = bad_posture
@@ -1965,16 +2438,45 @@ def main() -> None:
                 f"semantic check for {early_refusal['code']} claiming posture {bad_posture['state']}",
             )
 
-    # Post-security-gate refusal claiming uninspected posture must fail BOTH schema and semantic checks
+    # Shared-code & format/handler contradictions must fail BOTH schema and semantic checks
     ex3a_rec = read_json(EXAMPLES / "ex3a-cap50-refuse.receipt.json")
     ex3a_lim = read_json(EXAMPLES / "ex3a-cap50-refuse.limits.json")
-    bad_p5_uninspected = copy.deepcopy(ex3a_rec)
-    bad_p5_uninspected["security_posture"] = {"state": "uninspected"}
-    assert_invalid_schema_obj(receipt_schema, bad_p5_uninspected, "max_output_bytes refusal claiming uninspected")
-    assert_semantic_failure(
-        lambda: check_refused_bundle_semantics("ex3a-uninspected", bad_p5_uninspected, ex3a_lim),
-        "semantic check for max_output_bytes refusal claiming uninspected",
-    )
+    matrix_contradictions = [
+        # Post-Phase-5 PDF refusal claiming uninspected
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "limit_exceeded", "code": "max_output_bytes", "budget": 50}, {"state": "uninspected"}),
+        # XML/HTML max_object_depth claiming uninspected
+        ({"family": "text", "kind": "xml"}, {"kind": "limit_exceeded", "code": "max_object_depth", "budget": 64}, {"state": "uninspected"}),
+        ({"family": "text", "kind": "html"}, {"kind": "limit_exceeded", "code": "max_object_depth", "budget": 64}, {"state": "uninspected"}),
+        # OOXML post-gate codes claiming uninspected
+        ({"family": "ooxml", "kind": "docx"}, {"kind": "limit_exceeded", "code": "max_object_depth", "budget": 64}, {"state": "uninspected"}),
+        ({"family": "ooxml", "kind": "docx"}, {"kind": "limit_exceeded", "code": "max_decoded_stream_bytes", "budget": 104857600}, {"state": "uninspected"}),
+        ({"family": "ooxml", "kind": "xlsx"}, {"kind": "limit_exceeded", "code": "max_total_decoded_bytes", "budget": 419430400}, {"state": "uninspected"}),
+        ({"family": "ooxml", "kind": "pptx"}, {"kind": "limit_exceeded", "code": "max_decompression_ratio", "budget": 200}, {"state": "uninspected"}),
+        # Encrypted PDF dual-phase stream/filter refusals with empty_user_password=false / missing permissions_mask
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "limit_exceeded", "code": "max_filter_chain_length", "budget": 4}, {"state": "encrypted", "handler": "standard", "revision": 6, "empty_user_password": False}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "limit_exceeded", "code": "max_decoded_stream_bytes", "budget": 104857600}, {"state": "encrypted", "handler": "standard", "revision": 6, "empty_user_password": False}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "limit_exceeded", "code": "max_total_decoded_bytes", "budget": 419430400}, {"state": "encrypted", "handler": "standard", "revision": 6, "empty_user_password": False}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "limit_exceeded", "code": "max_decompression_ratio", "budget": 200}, {"state": "encrypted", "handler": "standard", "revision": 6, "empty_user_password": False}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "unsupported", "code": "unsupported_pdf_filter"}, {"state": "encrypted", "handler": "standard", "revision": 6, "empty_user_password": False}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "malformed", "code": "invalid_pdf_stream"}, {"state": "encrypted", "handler": "standard", "revision": 6, "empty_user_password": False}),
+        # Format/handler cross-wiring contradictions
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "encrypted", "code": "encrypted_archive"}, {"state": "encrypted", "handler": "zip-crypto"}),
+        ({"family": "ooxml", "kind": "docx"}, {"kind": "encrypted", "code": "encrypted_archive"}, {"state": "encrypted", "handler": "standard"}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "encrypted", "code": "password_required"}, {"state": "encrypted", "handler": "ooxml-cfb"}),
+        ({"family": "pdf", "kind": "pdf"}, {"kind": "unsupported", "code": "unsupported_security_handler"}, {"state": "encrypted", "handler": "standard"}),
+    ]
+    for bad_fmt, bad_ref, bad_post in matrix_contradictions:
+        bad_mat = copy.deepcopy(ex3a_rec)
+        bad_mat["format"] = bad_fmt
+        bad_mat["input_bytes"] = 512
+        bad_mat["refusal"] = bad_ref
+        bad_mat["security_posture"] = bad_post
+        lbl = f"{bad_fmt['kind']}:{bad_ref['code']}:{bad_post['state']}:{bad_post.get('handler', '')}"
+        assert_invalid_schema_obj(receipt_schema, bad_mat, f"schema matrix contradiction ({lbl})")
+        assert_semantic_failure(
+            lambda r=bad_mat: check_refused_bundle_semantics("matrix-contradiction", r, ex3a_lim),
+            f"semantic matrix contradiction ({lbl})",
+        )
 
     bad = copy.deepcopy(ex1_rec)
     bad["format"] = {"family": "text", "kind": "pdf"}
