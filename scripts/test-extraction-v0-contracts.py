@@ -1846,21 +1846,161 @@ def _check_ooxml_stream_and_ratio_bounds(
 def _min_streaming_xml_prefix_tags(k_cands: int, max_depth: int) -> int | None:
     """Exact minimum consumed tag bytes in a valid streaming XML prefix that flushes k_cands >= 1 non-empty candidate leaves
     without exceeding 1-based element nesting depth max_depth (root == depth 1, §1.4, §2.2).
-    - Open tag <x> (depth d -> d + 1 <= max_depth): 3 bytes, 1 flush boundary.
-    - Close tag </x> (depth d -> d - 1 >= 0, stopping at 0 if final): 4 bytes, 1 flush boundary.
-    - Self-closing tag <x/> (at depth d in 1..max_depth - 1, temporarily touching d + 1 <= max_depth): 4 bytes, 2 flush boundaries
-      (start event flushes text before <x/>; immediate end event resets depth to d while empty text buffer produces 0 leaves)."""
+    - Open tag <x> (depth d -> d + 1 <= max_depth): 3 bytes, 1 post-root flush boundary.
+    - Close tag </x> (depth d -> d - 1 >= 1, or 0 if final): 4 bytes, 1 flush boundary AND decrements depth so a subsequent
+      3-byte open tag <x> can follow (alternating </x> + <x> costs 7 bytes per 2 boundaries = 3.5 bytes/boundary, beating
+      4-byte self-closing <x/> boundaries after the depth cap is reached!)."""
     if max_depth < 1 or k_cands < 1:
         return None
     if max_depth == 1:
         # Only <r>L1</r> can flush at depth 1; a second leaf requires a child element at depth 2.
         return 7 if k_cands == 1 else None
-    # With max_depth >= 2, we can open d_open in 2..min(max_depth, k_cands + 1) nested tags (cost 3 * d_open, providing
-    # d_open - 1 post-root flush boundaries) and supply any remaining rem = k_cands - (d_open - 1) boundaries via
-    # self-closing <x/> tags at depth <= max_depth - 1 (or a trailing </x>), each costing 4 bytes.
     d_open = min(max_depth, k_cands + 1)
     rem = k_cands - (d_open - 1)
-    return 3 * d_open + 4 * rem
+    return 3 * d_open + 7 * (rem // 2) + 4 * (rem % 2)
+
+
+def _check_xlsx_literal_stream_packing(
+    stem: str,
+    *,
+    sheet_order: list[str],
+    sheet_mins: dict[str, int],
+    sheet_lit_extras: dict[str, dict[str, int]],
+    can_use_shared: bool,
+    stream_cap: int,
+) -> None:
+    """Exact indivisibility-aware & per-worksheet feasibility check for XLSX literal placement under effective single-stream
+    capacity stream_cap = min(max_decoded_stream_bytes, ratio_ceiling):
+    - Every literal extra_i = max(0, min_xml_encoded_bytes(s_i) - 1) used on worksheet s must reside EITHER inline inside
+      worksheet s itself (consuming s's remaining stream budget rem_s = stream_cap - sheet_mins[s]) OR as a whole indivisible
+      entry in the single archive-wide xl/sharedStrings.xml stream (if max_archive_entries >= 3 + len(sheet_order) + 1).
+    - Another lightly populated worksheet s2 CANNOT hold s1's inline cell literals!
+    - Any literal with extra_i > rem_s MUST go into sharedStrings.xml; for literals shared across multiple sheets or fitting
+      inline, greedy largest-first packing within each worksheet upper-bounds how many literal bytes worksheet s can absorb
+      inline (since all inline copies of s_i have equal per-byte savings and smaller items pack at least as tightly in the
+      residual capacity when fractional, while exact 1D single-bin DP / greedy Check handles indivisible items!)."""
+    all_lits: dict[str, int] = {}
+    for sp in sheet_order:
+        for lit, ext in sheet_lit_extras[sp].items():
+            all_lits[lit] = ext
+        require(
+            sheet_mins[sp] <= stream_cap,
+            f"{stem}: xlsx worksheet {sp} base framing ({sheet_mins[sp]}) exceeds single-stream ceiling ({stream_cap})",
+        )
+    if not all_lits:
+        return
+
+    if not can_use_shared:
+        # No sharedStrings.xml entry allowed by max_archive_entries: EVERY worksheet must hold ALL of its own distinct literals inline!
+        for sp in sheet_order:
+            inline_req = sheet_mins[sp] + sum(sheet_lit_extras[sp].values())
+            require(
+                inline_req <= stream_cap,
+                f"{stem}: xlsx worksheet {sp} without sharedStrings requires >= {inline_req} decoded bytes, exceeding stream ceiling ({stream_cap})",
+            )
+        return
+
+    # With sharedStrings.xml available (capacity shared_rem = stream_cap - 15 for <sst>..</sst> framing, and >= 7 + lit_min per <si><t>..</t></si>
+    # so each literal placed in sharedStrings costs at least sh_cost = ext + 8 inside sharedStrings, or conservatively >= max(1, ext)):
+    # 1. Exact indivisible upper bound on how many items of size > stream_cap // 2 can fit per stream (at most 1 per eligible stream!).
+    # More generally, for each worksheet sp, compute the exact maximum sum of sheet_lit_extras[sp] that can fit inline within
+    # rem_s = stream_cap - sheet_mins[sp] respecting item indivisibility!
+    rem_by_sheet = {sp: stream_cap - sheet_mins[sp] for sp in sheet_order}
+
+    def max_packable_subset_sum(weights: list[int], cap: int) -> int:
+        nonzero = sorted((w for w in weights if 0 < w <= cap), reverse=True)
+        if not nonzero:
+            return 0
+        total_w = sum(nonzero)
+        if total_w <= cap:
+            return total_w
+        # Branch-and-bound exact 0/1 subset-sum maximum <= cap (fast for arbitrary literal sizes!)
+        suffix = [0] * (len(nonzero) + 1)
+        for idx in range(len(nonzero) - 1, -1, -1):
+            suffix[idx] = suffix[idx + 1] + nonzero[idx]
+        best = 0
+
+        def dfs(idx: int, curr: int) -> None:
+            nonlocal best
+            if curr > best:
+                best = curr
+            if idx == len(nonzero) or best == cap or curr + suffix[idx] <= best:
+                return
+            w = nonzero[idx]
+            if curr + w <= cap:
+                dfs(idx + 1, curr + w)
+            if best < cap:
+                dfs(idx + 1, curr)
+
+        # Exact 1D subset-sum maximum <= cap via Python big-integer bitset DP (O(N * cap / word_size) for cap <= 250_000,
+        # branch-and-bound for <= 40 items, and large-item > cap//2 indivisibility cap for huge capacities!):
+        if len(nonzero) <= 40:
+            dfs(0, 0)
+            return best
+        if cap <= 250_000:
+            mask_limit = (1 << (cap + 1)) - 1
+            reachable = 1
+            for w in nonzero:
+                reachable = (reachable | (reachable << w)) & mask_limit
+            return reachable.bit_length() - 1
+        # Even when cap > 250_000 and len(nonzero) > 40, at most ONE item > cap // 2 can ever pack into cap!
+        heavy = [w for w in nonzero if w > cap // 2]
+        light_sum = sum(w for w in nonzero if w <= cap // 2)
+        best_with_heavy = (heavy[0] + min(cap - heavy[0], light_sum)) if heavy else 0
+        return max(best_with_heavy, min(cap, light_sum))
+
+    # Necessary condition 1 (Per-worksheet + sharedStrings joint capacity):
+    # For EVERY individual worksheet sp, any literal on sp NOT packed inline into sp MUST live in sharedStrings.xml!
+    # Inside sharedStrings.xml (<sst><si><t>...</t></si></sst>), root framing is >= 11 bytes (<sst></sst>) and each entry
+    # <si><t>LIT</t></si> is >= 15 + m = ext + 16 bytes (conservatively >= ext + 1 = m bytes, while root >= 11 bytes).
+    shared_cap = max(0, stream_cap - 11)
+    forced_to_shared: set[str] = set()
+    for sp in sheet_order:
+        # Inline in sp, replacing '0' in <c><v>0</v></c> with inlineStr (<c t="inlineStr"><is><t>LIT</t></is></c>) adds >= ext bytes;
+        # in sharedStrings.xml, each entry <si><t>LIT</t></si> costs >= ext + 8 bytes (conservatively >= ext + 1).
+        sp_inline_weights = [ext for ext in sheet_lit_extras[sp].values() if ext > 0]
+        max_inline_sp = max_packable_subset_sum(sp_inline_weights, rem_by_sheet[sp])
+        # Even if max_inline_sp bytes fit inline, any remaining items each carry >= ext + 1 bytes in sharedStrings!
+        min_sp_overflow_to_shared = sum(sp_inline_weights) - max_inline_sp
+        require(
+            min_sp_overflow_to_shared <= shared_cap,
+            f"{stem}: xlsx worksheet {sp} literal overflow ({min_sp_overflow_to_shared}) exceeds sharedStrings stream ceiling ({stream_cap})",
+        )
+        # Furthermore, check indivisible > stream_cap // 2 literals on worksheet sp directly: at most ONE literal with
+        # ext > rem_by_sheet[sp] // 2 can fit inline in sp, and at most ONE literal with (ext + 1) > shared_cap // 2 can fit
+        # in sharedStrings.xml — so worksheet sp can NEVER reference >= 3 distinct literals whose sizes exceed max(rem_s, shared_cap) // 2!
+        half_ceil = max(rem_by_sheet[sp], shared_cap) // 2
+        oversized_on_sp = [ext for ext in sp_inline_weights if ext > half_ceil]
+        require(
+            len(oversized_on_sp) <= 2,
+            f"{stem}: xlsx worksheet {sp} references {len(oversized_on_sp)} indivisible literals > {half_ceil} bytes across only 2 eligible streams",
+        )
+        for lit, ext in sheet_lit_extras[sp].items():
+            if ext > rem_by_sheet[sp]:
+                forced_to_shared.add(lit)
+
+    # Necessary condition 2 (Global across all worksheets + sharedStrings):
+    # Every literal forced out of ANY worksheet (ext > rem_by_sheet[sp]) MUST reside whole in the single sharedStrings.xml
+    # (and at most ONE forced literal can exceed shared_cap // 2)!
+    forced_weights = [all_lits[lit] + 1 for lit in forced_to_shared]
+    forced_shared_bytes = sum(forced_weights)
+    require(
+        forced_shared_bytes <= shared_cap,
+        f"{stem}: xlsx literals too large for their worksheets ({forced_shared_bytes}) exceed sharedStrings stream ceiling ({stream_cap})",
+    )
+    require(
+        sum(1 for w in forced_weights if w > shared_cap // 2) <= 1,
+        f"{stem}: multiple indivisible literals forced into sharedStrings exceed half of sharedStrings stream ceiling ({stream_cap})",
+    )
+    max_total_inline = sum(
+        max_packable_subset_sum([ext for ext in sheet_lit_extras[sp].values() if ext > 0], rem_by_sheet[sp])
+        for sp in sheet_order
+    )
+    min_global_shared = sum(ext for ext in all_lits.values() if ext > 0) - max_total_inline
+    require(
+        min_global_shared <= shared_cap,
+        f"{stem}: xlsx global literal overflow ({min_global_shared}) exceeds sharedStrings stream ceiling ({stream_cap})",
+    )
 
 
 def _check_mid_page_truncation_feasibility(
@@ -2123,13 +2263,20 @@ def check_ok_bundle_semantics(
             require(input_bytes >= 22, f"{stem}: valid XLSX ZIP requires input_bytes >= 22, got {input_bytes}")
             sheet_order: list[str] = []
             sheet_stats: dict[str, list[int]] = {}
+            sheet_lit_extras: dict[str, dict[str, int]] = {}
             for b in leaves:
                 sp = str(b["loc"]["part"])  # type: ignore[index]
                 if sp not in sheet_stats:
                     sheet_order.append(sp)
                     sheet_stats[sp] = [0, 0]  # [cand_rows, non_empty_cells]
+                    sheet_lit_extras[sp] = {}
                 sheet_stats[sp][0] += 1
-                sheet_stats[sp][1] += sum(1 for c in b["cells"] if str(c) != "")  # type: ignore[index]
+                for c in b["cells"]:  # type: ignore[index]
+                    cs = str(c)
+                    if cs != "":
+                        sheet_stats[sp][1] += 1
+                        if cs not in ("TRUE", "FALSE") and cs not in sheet_lit_extras[sp]:
+                            sheet_lit_extras[sp][cs] = max(0, min_xml_encoded_bytes(cs) - 1)
             if resolved_cause == "mid_page":
                 if sheet_order:
                     sheet_stats[sheet_order[-1]][0] += 1
@@ -2137,31 +2284,11 @@ def check_ok_bundle_semantics(
                 else:
                     sheet_order.append("__cand_sheet__")
                     sheet_stats["__cand_sheet__"] = [1, 1]
+                    sheet_lit_extras["__cand_sheet__"] = {}
 
             min_sheets_opened = len(sheet_order)
             min_entries = 3 + min_sheets_opened
             min_depth = 5 if total_cand_leaves >= 1 else 3
-            # Each opened worksheet needs >= 15 root bytes (<worksheet><sheetData/></worksheet>), +11 per <row>..</row>,
-            # and +15 per non-empty cell (<c><v>0</v></c>, safe even under 100% sharedStrings index reuse!).
-            sheet_mins = [15 + 11 * sheet_stats[sp][0] + 15 * sheet_stats[sp][1] for sp in sheet_order]
-            distinct_literals = {
-                str(c) for b in leaves for c in b["cells"] if str(c) != "" and str(c) not in ("TRUE", "FALSE")  # type: ignore[index]
-            }
-            lit_mins = [min_xml_encoded_bytes(s) for s in distinct_literals]
-            max_lit_stream = max((m + 7 for m in lit_mins), default=15)
-            # Every distinct literal (> 1 byte) must appear at least once either inline in one of the opened worksheets or in
-            # the optional single xl/sharedStrings.xml stream; subtracting 1 byte per literal prevents double-counting the
-            # single '0' index placeholder in <c><v>0</v></c>, and distributing sheetframing + extra_lit_bytes across at most
-            # (min_sheets_opened + 1) content streams yields a tight pigeonhole per-stream lower bound!
-            extra_lit_bytes = sum(max(0, m - 1) for m in lit_mins)
-            xlsx_streams = [15, 15, 15] + sheet_mins
-            min_total_decoded = sum(xlsx_streams) + extra_lit_bytes
-            content_stream_slots = max(1, min_sheets_opened + (1 if lit_mins else 0))
-            pigeonhole_content_stream = (sum(sheet_mins) + extra_lit_bytes + content_stream_slots - 1) // content_stream_slots
-            max_possible_xlsx_streams = min(
-                budgets["max_archive_entries"],
-                3 + min_sheets_opened + (1 if lit_mins else 0),
-            )
             require(
                 budgets["max_archive_entries"] >= min_entries,
                 f"{stem}: XLSX requires max_archive_entries >= {min_entries}, got {budgets['max_archive_entries']}",
@@ -2170,19 +2297,44 @@ def check_ok_bundle_semantics(
                 budgets["max_object_depth"] >= min_depth,
                 f"{stem}: XLSX requires max_object_depth >= {min_depth}, got {budgets['max_object_depth']}",
             )
+            # Each opened worksheet needs >= 15 root bytes (<worksheet><sheetData/></worksheet>), +11 per <row>..</row>,
+            # and +15 per non-empty cell (<c><v>0</v></c>, safe even under 100% sharedStrings index reuse!).
+            sheet_min_by_part = {sp: 15 + 11 * sheet_stats[sp][0] + 15 * sheet_stats[sp][1] for sp in sheet_order}
+            sheet_mins = [sheet_min_by_part[sp] for sp in sheet_order]
+            distinct_literals = {
+                str(c) for b in leaves for c in b["cells"] if str(c) != "" and str(c) not in ("TRUE", "FALSE")  # type: ignore[index]
+            }
+            lit_mins = [min_xml_encoded_bytes(s) for s in distinct_literals]
+            max_lit_stream = max((m + 7 for m in lit_mins), default=15)
+            extra_lit_bytes = sum(max(0, m - 1) for m in lit_mins)
+            xlsx_streams = [15, 15, 15] + sheet_mins
+            min_total_decoded = sum(xlsx_streams) + extra_lit_bytes
+
+            # xl/sharedStrings.xml can exist ONLY if max_archive_entries permits at least 1 extra entry beyond 3 + min_sheets_opened!
+            can_use_shared = bool(lit_mins) and (budgets["max_archive_entries"] >= min_entries + 1)
+            max_possible_xlsx_streams = min_entries + (1 if can_use_shared else 0)
             _check_ooxml_stream_and_ratio_bounds(
                 stem,
                 "xlsx",
-                stream_mins=xlsx_streams
-                + (
-                    [max(max_lit_stream, pigeonhole_content_stream)]
-                    if max(max_lit_stream, pigeonhole_content_stream) > max(xlsx_streams)
-                    else []
-                ),
+                stream_mins=xlsx_streams + ([max_lit_stream] if max_lit_stream > max(xlsx_streams) else []),
                 min_total_decoded=min_total_decoded,
                 max_possible_streams=max_possible_xlsx_streams,
                 input_bytes=input_bytes,
                 budgets=budgets,
+            )
+            compressed_avail = max(0, input_bytes - 22)
+            xlsx_ratio_ceiling = max(
+                budgets["decompression_ratio_grace_bytes"],
+                compressed_avail * budgets["max_decompression_ratio"],
+            )
+            eff_xlsx_single_stream_cap = min(budgets["max_decoded_stream_bytes"], xlsx_ratio_ceiling)
+            _check_xlsx_literal_stream_packing(
+                stem,
+                sheet_order=sheet_order,
+                sheet_mins=sheet_min_by_part,
+                sheet_lit_extras=sheet_lit_extras,
+                can_use_shared=can_use_shared,
+                stream_cap=eff_xlsx_single_stream_cap,
             )
             if resolved_cause == "mid_page":
                 eff_stream_cap = min(
@@ -3841,8 +3993,54 @@ def main() -> None:
         "7-byte streaming-truncated XML (<a>X<b>) requires child start tag at depth 2",
         expected_substr="streaming-truncated XML at max_object_depth=1 requires input_bytes >= 8",
     )
-    # Depth-conditioned repeated-boundary streaming XML control: 3 admitted 'A' leaves + 1 rejected 5-byte leaf at max_object_depth=2
-    # requires >= 3*2 + 4*3 = 18 prefix tag bytes (<r>A<b/>A<b/>A<b>XXXXX -> 18 + 3 + 5 = 26 bytes); input_bytes=24 cannot exceed max_output_bytes=10!
+    # Depth-conditioned repeated-boundary streaming XML controls:
+    # 1) Alternating close/open positive boundary controls at depth 2:
+    #    - 18-byte prefix '<r>A<x>A</x>ZZZ<x>' (k_cands=3, depth=2 -> 13 prefix tag bytes + 2 admitted bytes + 3-byte 'ZZZ' = 18 bytes)
+    #      admits 'A\nA' (3 bytes) and legitimately rejects 'ZZZ' (3+1+3=7 > max_output_bytes=6)!
+    xml_2adm_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": "A\nA",
+        "blocks": [
+            {"id": f"b{i}", "kind": "xml:text", "text": "A", "doc_text_range": {"start_byte": 2 * i, "end_byte": 2 * i + 1}, "loc": {"kind": "xml:locator", "index": i}}
+            for i in range(2)
+        ],
+    }
+    xml_2adm_rec_18: dict[str, object] = copy.deepcopy(xml_trunc_rec)
+    xml_2adm_rec_18["input_bytes"] = 18
+    xml_2adm_rec_18["quality"] = copy.deepcopy(xml_2adm_doc["quality"])
+    xml_2adm_depth2_lim = copy.deepcopy(def_lim)
+    xml_2adm_depth2_lim["output_overflow"] = "truncate_partial"
+    xml_2adm_depth2_lim["budgets"]["max_object_depth"] = 2  # type: ignore[index]
+    xml_2adm_depth2_lim["budgets"]["max_output_bytes"] = 6  # type: ignore[index]
+    check_ok_bundle_semantics("xml-depth2-18bytes-alternating-close-open-ok", xml_2adm_rec_18, xml_2adm_doc, xml_2adm_depth2_lim)
+
+    #    - 65-byte depth-2 document with 11 admitted 'A' leaves + 1 rejected 5-byte leaf (k_cands=12, depth=2 -> 45 prefix tag bytes,
+    #      leaving up to 65 - 45 - 11 = 9 candidate bytes, e.g. 49 total markup bytes with closing '</r>' + 11 + 5 = 65 bytes)
+    #      legitimately truncates at max_output_bytes=26 (21 + 1 + 5 = 27 > 26)!
+    xml_11adm_text = "\n".join(["A"] * 11)
+    xml_11adm_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": xml_11adm_text,
+        "blocks": [
+            {"id": f"b{i}", "kind": "xml:text", "text": "A", "doc_text_range": {"start_byte": 2 * i, "end_byte": 2 * i + 1}, "loc": {"kind": "xml:locator", "index": i}}
+            for i in range(11)
+        ],
+    }
+    xml_11adm_rec_65: dict[str, object] = copy.deepcopy(xml_trunc_rec)
+    xml_11adm_rec_65["input_bytes"] = 65
+    xml_11adm_rec_65["quality"] = copy.deepcopy(xml_11adm_doc["quality"])
+    xml_11adm_depth2_lim = copy.deepcopy(def_lim)
+    xml_11adm_depth2_lim["output_overflow"] = "truncate_partial"
+    xml_11adm_depth2_lim["budgets"]["max_object_depth"] = 2  # type: ignore[index]
+    xml_11adm_depth2_lim["budgets"]["max_output_bytes"] = 26  # type: ignore[index]
+    check_ok_bundle_semantics("xml-depth2-65bytes-12cands-alternating-ok", xml_11adm_rec_65, xml_11adm_doc, xml_11adm_depth2_lim)
+
+    # 2) Tight depth-2 repeated-boundary negative control vs depth-5 nested-open positive control:
+    #    3 admitted 'A' leaves + 1 rejected leaf (k_cands=4): at depth=2, _min_streaming_xml_prefix_tags(4, 2) == 17 bytes
+    #    ('<r>A<x>A</x>A<x>...' + 3 admitted bytes = 20 bytes), so input_bytes=23 leaves at most 3 candidate bytes (5+1+3=9 <= 10 -> impossible!),
+    #    whereas at depth=5, _min_streaming_xml_prefix_tags(4, 5) == 15 bytes ('<r>A<a>A<b>A<c>XXXXX' -> 5 candidate bytes, 5+1+5=11 > 10 -> valid!).
     xml_3adm_doc: dict[str, object] = {
         "capabilities": ["contract: docprims-extraction/v0"],
         "quality": {"status": "partial", "reasons": ["limit_truncated"]},
@@ -3852,21 +4050,21 @@ def main() -> None:
             for i in range(3)
         ],
     }
-    xml_3adm_rec_24: dict[str, object] = copy.deepcopy(xml_trunc_rec)
-    xml_3adm_rec_24["input_bytes"] = 24
-    xml_3adm_rec_24["quality"] = copy.deepcopy(xml_3adm_doc["quality"])
+    xml_3adm_rec_23: dict[str, object] = copy.deepcopy(xml_trunc_rec)
+    xml_3adm_rec_23["input_bytes"] = 23
+    xml_3adm_rec_23["quality"] = copy.deepcopy(xml_3adm_doc["quality"])
     xml_3adm_depth2_lim = copy.deepcopy(def_lim)
     xml_3adm_depth2_lim["output_overflow"] = "truncate_partial"
     xml_3adm_depth2_lim["budgets"]["max_object_depth"] = 2  # type: ignore[index]
     xml_3adm_depth2_lim["budgets"]["max_output_bytes"] = 10  # type: ignore[index]
     assert_semantic_failure(
-        lambda: check_ok_bundle_semantics("xml-depth2-repeated-boundary-24bytes-bad", xml_3adm_rec_24, xml_3adm_doc, xml_3adm_depth2_lim),
-        "24-byte XML at max_object_depth=2 with 3 admitted leaves leaves at most 3 candidate bytes, so max_output_bytes=10 truncation is impossible",
+        lambda: check_ok_bundle_semantics("xml-depth2-repeated-boundary-23bytes-bad", xml_3adm_rec_23, xml_3adm_doc, xml_3adm_depth2_lim),
+        "23-byte XML at max_object_depth=2 with 3 admitted leaves leaves at most 3 candidate bytes, so max_output_bytes=10 truncation is impossible",
         expected_substr="impossible limit_truncated claim",
     )
     xml_3adm_depth5_lim = copy.deepcopy(xml_3adm_depth2_lim)
     xml_3adm_depth5_lim["budgets"]["max_object_depth"] = 5  # type: ignore[index]
-    check_ok_bundle_semantics("xml-depth5-nested-open-24bytes-ok", xml_3adm_rec_24, xml_3adm_doc, xml_3adm_depth5_lim)
+    check_ok_bundle_semantics("xml-depth5-nested-open-23bytes-ok", xml_3adm_rec_23, xml_3adm_doc, xml_3adm_depth5_lim)
 
     # Per-leaf framing markup lower bounds for 1,000 one-character leaves across XML, DOCX, PPTX, and XLSX
     k_many = 1000
@@ -4083,17 +4281,111 @@ def main() -> None:
             "xlsx-100lits-stream2000-bad", xlsx_100lits_rec_ok, xlsx_100lits_doc, xlsx_100lits_stream2000_lim
         ),
         "100 distinct ~1KB XLSX literals on 1 worksheet cannot fit into worksheet + sharedStrings with max_decoded_stream_bytes=2000",
-        expected_substr="requires max_decoded_stream_bytes >=",
+        expected_substr="exceed 5 opened streams * max_decoded_stream_bytes",
     )
-    xlsx_100lits_ratio_rec = copy.deepcopy(xlsx_100lits_rec_ok)
-    xlsx_100lits_ratio_rec["input_bytes"] = 3000
+    # Aggregate ratio-only negative control (input_bytes=60022 -> compressed_avail=60000 >= per-stream max_lit_stream, so per-stream
+    # ratio passes while aggregate decoded bytes 101671 > 60000 fails strictly on aggregate archive ratio/grace capacity!)
+    xlsx_100lits_agg_ratio_rec = copy.deepcopy(xlsx_100lits_rec_ok)
+    xlsx_100lits_agg_ratio_rec["input_bytes"] = 60_022
     assert_semantic_failure(
         lambda: check_ok_bundle_semantics(
-            "xlsx-100lits-ratio-bad", xlsx_100lits_ratio_rec, xlsx_100lits_doc, strict_ratio_lim
+            "xlsx-100lits-aggregate-ratio-bad", xlsx_100lits_agg_ratio_rec, xlsx_100lits_doc, strict_ratio_lim
         ),
-        "100 distinct ~1KB XLSX literals cannot pass input_bytes=3000 with decompression_ratio_grace_bytes=0 and max_decompression_ratio=1",
-        expected_substr="exceed decompression-ratio/grace ceiling",
+        "100 distinct ~1KB XLSX literals cannot pass input_bytes=60022 with grace=0 and ratio=1 (aggregate decoded 101671 > 60000)",
+        expected_substr="required aggregate decoded bytes",
     )
+    # Archive-entry constrained sharedStrings omission control: max_archive_entries=4 leaves room only for the 3 mandatory parts +
+    # sheet1.xml (no sharedStrings.xml!), forcing all ~100KB literals inline into sheet1.xml (> max_decoded_stream_bytes=60000)!
+    xlsx_100lits_entries4_lim = copy.deepcopy(def_lim)
+    xlsx_100lits_entries4_lim["budgets"]["max_archive_entries"] = 4  # type: ignore[index]
+    xlsx_100lits_entries4_lim["budgets"]["max_decoded_stream_bytes"] = 60_000  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "xlsx-100lits-entries4-no-sharedstrings-bad", xlsx_100lits_rec_ok, xlsx_100lits_doc, xlsx_100lits_entries4_lim
+        ),
+        "max_archive_entries=4 precludes sharedStrings.xml, so 100KB literals cannot fit in max_decoded_stream_bytes=60000",
+        expected_substr="without sharedStrings requires >=",
+    )
+    # Multi-worksheet dilution control: adding 4 lightly populated worksheets (sheet2..sheet5) cannot supply sheet1's ~100KB literals
+    # when max_decoded_stream_bytes=40000 (sheet1 + sharedStrings can hold at most ~80KB total)!
+    xlsx_diluted_blocks = copy.deepcopy(xlsx_100lits_doc["blocks"])  # type: ignore[arg-type]
+    xlsx_diluted_text_parts = [lit_row_text]
+    curr_end = len(lit_row_text)
+    for s_idx in range(1, 5):
+        s_start = curr_end + 1
+        s_end = s_start + 1
+        curr_end = s_end
+        xlsx_diluted_text_parts.append("Z")
+        xlsx_diluted_blocks.append(  # type: ignore[attr-defined]
+            {
+                "id": f"b{s_idx}",
+                "kind": "xlsx:row",
+                "text": "Z",
+                "cells": ["Z"],
+                "doc_text_range": {"start_byte": s_start, "end_byte": s_end},
+                "loc": {
+                    "kind": "xlsx:locator",
+                    "part": f"xl/worksheets/sheet{s_idx + 1}.xml",
+                    "sheet_index": s_idx,
+                    "sheet_name": f"S{s_idx + 1}",
+                    "row_1based": 1,
+                },
+            }
+        )
+    xlsx_diluted_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": "\n".join(xlsx_diluted_text_parts),
+        "blocks": xlsx_diluted_blocks,
+    }
+    xlsx_diluted_stream40k_lim = copy.deepcopy(def_lim)
+    xlsx_diluted_stream40k_lim["budgets"]["max_decoded_stream_bytes"] = 40_000  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "xlsx-multi-sheet-dilution-bad", xlsx_100lits_rec_ok, xlsx_diluted_doc, xlsx_diluted_stream40k_lim
+        ),
+        "lightly populated sibling worksheets cannot store sheet1's 100KB literals under max_decoded_stream_bytes=40000",
+        expected_substr="literal overflow",
+    )
+    # Indivisible large-literal packing control: 3 distinct 31,000-byte literals on sheet1 with max_archive_entries=5 and
+    # max_decoded_stream_bytes=50000 (sheet1 fits at most ONE 31KB literal inline; sharedStrings fits at most ONE 31KB literal;
+    # the 3rd 31KB literal cannot be split across streams!)
+    lit_31k = [f"BIG{i}_" + ("Q" * 30_995) for i in range(3)]
+    lit_31k_text = "\t".join(lit_31k)
+    xlsx_3x31k_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": lit_31k_text,
+        "blocks": [
+            {
+                "id": "b0",
+                "kind": "xlsx:row",
+                "text": lit_31k_text,
+                "cells": lit_31k,
+                "doc_text_range": {"start_byte": 0, "end_byte": len(lit_31k_text)},
+                "loc": {
+                    "kind": "xlsx:locator",
+                    "part": "xl/worksheets/sheet1.xml",
+                    "sheet_index": 0,
+                    "sheet_name": "S",
+                    "row_1based": 1,
+                },
+            }
+        ],
+    }
+    xlsx_3x31k_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    xlsx_3x31k_rec["input_bytes"] = 120_000
+    xlsx_3x31k_bad_lim = copy.deepcopy(def_lim)
+    xlsx_3x31k_bad_lim["budgets"]["max_archive_entries"] = 5  # type: ignore[index]
+    xlsx_3x31k_bad_lim["budgets"]["max_decoded_stream_bytes"] = 50_000  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("xlsx-3x31k-indivisible-bad", xlsx_3x31k_rec, xlsx_3x31k_doc, xlsx_3x31k_bad_lim),
+        "three indivisible 31KB literals cannot pack into two 50KB streams (sheet1 + sharedStrings)",
+        expected_substr="literal overflow",
+    )
+    xlsx_3x31k_ok_lim = copy.deepcopy(xlsx_3x31k_bad_lim)
+    xlsx_3x31k_ok_lim["budgets"]["max_decoded_stream_bytes"] = 63_000  # type: ignore[index]
+    check_ok_bundle_semantics("xlsx-3x31k-indivisible-63k-ok", xlsx_3x31k_rec, xlsx_3x31k_doc, xlsx_3x31k_ok_lim)
 
     # Complete Markdown and HTML source-derived input_bytes lower bounds (validate schema + positive baseline first, then assert byte-floor rejection!)
     ascii_1000 = "A" * 1000
