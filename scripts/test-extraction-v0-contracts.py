@@ -799,118 +799,197 @@ HTML_VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "
 
 
 def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
-    """Reference disjoint streaming HTML leaf constructor matching docs/spec/text-assembly-v0.md §2.2:
+    """Reference DOM-tree + disjoint streaming HTML leaf constructor matching docs/spec/text-assembly-v0.md §2.2:
     - Replaces U+0000 with U+FFFD and normalizes CRLF/CR to LF.
-    - Skips excluded subtrees (<script>, <style>, <noscript>, <template>).
-    - Every text node and <br> belongs exclusively to its innermost open B_html ancestor (flushing any outer B_html
-      ancestor on inner B_html start and resuming outer accumulation after inner B_html closes, except inside <pre>
-      where descendant tags other than <br> and excluded subtrees remain inline)."""
+    - Builds a balanced DOM element tree via parser events (ignoring comments, attribute strings, and unmatched stray end tags;
+      treating `<tag .../>` on non-void elements per HTML5 as a start tag without closing; auto-closing implicit sibling `<p>`/`<li>`
+      and unwinding open tags up to a matching ancestor on `</tag>`).
+    - Selects the FIRST parsed `<body>` element in tree pre-order (outside excluded subtrees) if one exists, else the document root.
+    - Skips excluded subtrees (`<script>`, `<style>`, `<noscript>`, `<template>`) completely with all descendants.
+    - Every text node and `<br>` belongs exclusively to its innermost open `B_html` ancestor (flushing any outer `B_html`
+      ancestor on inner `B_html` start and resuming outer accumulation after inner `B_html` closes, except inside `<pre>`
+      where descendant tags other than `<br>` and excluded subtrees remain inline)."""
     preprocessed = raw_html.replace("\x00", "\ufffd").replace("\r\n", "\n").replace("\r", "\n")
 
-    # Determine whether a <body> element exists
-    has_body = "<body" in preprocessed.lower()
+    # Node format: `["el", tag_str, children_list]` or `["text", data_str]`
+    doc_root: list[object] = ["el", "__root__", []]
 
-    class _DisjointHTMLBuilder(HTMLParser):
+    class _HTMLTreeBuilder(HTMLParser):
         def __init__(self) -> None:
             super().__init__(convert_charrefs=True)
-            self.in_body = not has_body
-            self.excluded_depth = 0
-            self.pre_depth = 0
-            # Stack of `[tag, kind, buffer_str]`
-            self.b_stack: list[list[object]] = []
-            self.leaves: list[tuple[str, str]] = []
+            self.open_stack: list[list[object]] = [doc_root]
 
-        def _flush_top(self) -> None:
-            if not self.b_stack:
-                return
-            top = self.b_stack[-1]
-            kind = str(top[1])
-            buf = filter_hygiene(str(top[2]))
-            top[2] = ""
-            if kind == "html:code":
-                cleaned = buf.strip("\n").rstrip(" \t")
-                if cleaned.strip(TRIM_WS) != "":
-                    self.leaves.append((kind, cleaned))
-            else:
-                cleaned = buf.strip(TRIM_WS)
-                if cleaned != "":
-                    self.leaves.append((kind, cleaned))
+        def _open_element(self, tag: str) -> None:
+            t = tag.lower()
+            # HTML5 implicit end-tag rules relevant to B_html blocks:
+            # - Opening block-level tags auto-close an open `<p>` (unless separated by a table/template scope).
+            if t in ("p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "pre", "blockquote", "div", "section", "article"):
+                for idx in range(len(self.open_stack) - 1, 0, -1):
+                    st_tag = str(self.open_stack[idx][1])
+                    if st_tag == "p":
+                        del self.open_stack[idx:]
+                        break
+                    if st_tag in ("template", "table", "tbody", "thead", "tfoot", "tr", "td", "th"):
+                        break
+            # - Opening `<li>` auto-closes an open `<li>` within the nearest list container (`<ul>`, `<ol>`, `<menu>`).
+            if t == "li":
+                for idx in range(len(self.open_stack) - 1, 0, -1):
+                    st_tag = str(self.open_stack[idx][1])
+                    if st_tag == "li":
+                        del self.open_stack[idx:]
+                        break
+                    if st_tag in ("ul", "ol", "menu", "template"):
+                        break
+
+            node: list[object] = ["el", t, []]
+            parent_children: list[object] = self.open_stack[-1][2]  # type: ignore[assignment]
+            parent_children.append(node)
+            if t not in HTML_VOID_TAGS:
+                self.open_stack.append(node)
 
         def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            t = tag.lower()
-            if t == "body" and has_body:
-                self.in_body = True
-                return
-            if not self.in_body:
-                return
-            if self.excluded_depth > 0 or t in HTML_EXCLUDED_TAGS:
-                if t not in HTML_VOID_TAGS:
-                    self.excluded_depth += 1
-                return
-            if t == "br":
-                if self.b_stack:
-                    cur = str(self.b_stack[-1][2])
-                    if not cur.endswith("\n"):
-                        self.b_stack[-1][2] = cur + "\n"
-                return
-            if self.pre_depth > 0:
-                if t == "pre":
-                    self.pre_depth += 1
-                return
-            if t in HTML_CANDIDATE_BLOCK_KINDS:
-                # Flush outer open B_html buffer before entering nested B_html element!
-                if self.b_stack:
-                    self._flush_top()
-                self.b_stack.append([t, HTML_CANDIDATE_BLOCK_KINDS[t], ""])
-                if t == "pre":
-                    self.pre_depth = 1
+            self._open_element(tag)
+
+        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            # Per WHATWG HTML5, trailing `/>` on non-void HTML elements (such as `<template/>` or `<div/>`) is ignored
+            # and opens the element normally (unlike XML)! Void elements (`<br/>`, `<img/>`, etc.) do not push onto `open_stack`.
+            self._open_element(tag)
 
         def handle_endtag(self, tag: str) -> None:
             t = tag.lower()
-            if not self.in_body:
+            if t in HTML_VOID_TAGS:
                 return
-            if self.excluded_depth > 0:
-                if t not in HTML_VOID_TAGS:
-                    self.excluded_depth -= 1
-                return
-            if t == "body" and has_body:
-                while self.b_stack:
-                    self._flush_top()
-                    self.b_stack.pop()
-                self.in_body = False
-                return
-            if self.pre_depth > 0:
-                if t == "pre":
-                    self.pre_depth -= 1
-                    if self.pre_depth == 0 and self.b_stack and self.b_stack[-1][0] == "pre":
-                        self._flush_top()
-                        self.b_stack.pop()
-                return
-            if t in HTML_CANDIDATE_BLOCK_KINDS and self.b_stack and self.b_stack[-1][0] == t:
-                self._flush_top()
-                self.b_stack.pop()
+            # Unwind ONLY if a matching open element `t` exists on `open_stack` (ignoring `__root__` at index 0);
+            # unmatched stray end tags (e.g. `</div>` inside `<noscript>` or `<template>`) are ignored per HTML5!
+            # Inside an open `<template>` or `<noscript>`, non-matching end tags for outer elements do not close `<template>`/`<noscript>`!
+            for idx in range(len(self.open_stack) - 1, 0, -1):
+                st_tag = str(self.open_stack[idx][1])
+                if st_tag == t:
+                    del self.open_stack[idx:]
+                    return
+                if st_tag == "template" and t != "template":
+                    # `<template>` creates an isolated template scope; inner stray end tags cannot close outer elements!
+                    return
 
         def handle_data(self, data: str) -> None:
-            if not self.in_body or self.excluded_depth > 0 or not self.b_stack:
-                return
-            top = self.b_stack[-1]
-            cur = str(top[2])
-            if top[1] == "html:code":
-                top[2] = cur + data
-            else:
-                trimmed = data.strip(TRIM_WS)
-                if trimmed != "":
-                    if cur != "" and not cur.endswith("\n") and not cur.endswith(" "):
-                        cur += " "
-                    top[2] = cur + trimmed
+            if data:
+                parent_children: list[object] = self.open_stack[-1][2]  # type: ignore[assignment]
+                parent_children.append(["text", data])
 
-    builder = _DisjointHTMLBuilder()
-    builder.feed(preprocessed)
-    builder.close()
-    while builder.b_stack:
-        builder._flush_top()
-        builder.b_stack.pop()
-    return builder.leaves
+    tb = _HTMLTreeBuilder()
+    tb.feed(preprocessed)
+    tb.close()
+
+    # Locate the FIRST parsed `<body>` element outside excluded subtrees; fall back to `doc_root` if none exists.
+    def find_first_body(el_node: list[object]) -> list[object] | None:
+        # Iterative pre-order DFS so deeply nested trees never use Python recursion
+        dfs_stack: list[list[object]] = [el_node]
+        while dfs_stack:
+            curr = dfs_stack.pop()
+            c_tag = str(curr[1])
+            if c_tag in HTML_EXCLUDED_TAGS:
+                continue
+            if c_tag == "body":
+                return curr
+            children: list[object] = curr[2]  # type: ignore[assignment]
+            for ch in reversed(children):
+                ch_list: list[object] = ch  # type: ignore[assignment]
+                if ch_list[0] == "el":
+                    dfs_stack.append(ch_list)
+        return None
+
+    selected_root = find_first_body(doc_root) or doc_root
+
+    # Iterative pre-order/post-order disjoint `B_html` traversal over `selected_root`
+    leaves: list[tuple[str, str]] = []
+    # Stack of `[tag, kind, buffer_str]`
+    b_stack: list[list[object]] = []
+    pre_depth = 0
+
+    def flush_top() -> None:
+        if not b_stack:
+            return
+        top = b_stack[-1]
+        kind = str(top[1])
+        buf = filter_hygiene(str(top[2]))
+        top[2] = ""
+        if kind == "html:code":
+            # Strip leading LF and ALL trailing trim-whitespace (spaces, tabs, and LFs together), preserving leading indentation!
+            cleaned = buf.lstrip("\n").rstrip(TRIM_WS)
+            if cleaned.strip(TRIM_WS) != "":
+                leaves.append((kind, cleaned))
+        else:
+            cleaned = buf.strip(TRIM_WS)
+            if cleaned != "":
+                leaves.append((kind, cleaned))
+
+    # Explicit traversal stack: `("enter", node)` or `("exit_el", tag)`
+    walk_stack: list[tuple[str, object]] = [("enter", selected_root)]
+    while walk_stack:
+        action, payload = walk_stack.pop()
+        if action == "exit_el":
+            t = str(payload)
+            if pre_depth > 0:
+                if t == "pre":
+                    pre_depth -= 1
+                    if pre_depth == 0 and b_stack and b_stack[-1][0] == "pre":
+                        flush_top()
+                        b_stack.pop()
+            elif t in HTML_CANDIDATE_BLOCK_KINDS and b_stack and b_stack[-1][0] == t:
+                flush_top()
+                b_stack.pop()
+            continue
+
+        node_obj: list[object] = payload  # type: ignore[assignment]
+        if node_obj[0] == "text":
+            if b_stack:
+                data = str(node_obj[1])
+                top = b_stack[-1]
+                cur = str(top[2])
+                if top[1] == "html:code":
+                    top[2] = cur + data
+                else:
+                    trimmed = data.strip(TRIM_WS)
+                    if trimmed != "":
+                        if cur != "" and not cur.endswith("\n") and not cur.endswith(" "):
+                            cur += " "
+                        top[2] = cur + trimmed
+            continue
+
+        t = str(node_obj[1])
+        if t in HTML_EXCLUDED_TAGS:
+            continue
+        if t == "br":
+            if b_stack:
+                cur = str(b_stack[-1][2])
+                if not cur.endswith("\n"):
+                    b_stack[-1][2] = cur + "\n"
+            continue
+
+        pushed_block = False
+        if t != "__root__":
+            if pre_depth > 0:
+                if t == "pre":
+                    pre_depth += 1
+                    pushed_block = True
+            elif t in HTML_CANDIDATE_BLOCK_KINDS:
+                if b_stack:
+                    flush_top()
+                b_stack.append([t, HTML_CANDIDATE_BLOCK_KINDS[t], ""])
+                pushed_block = True
+                if t == "pre":
+                    pre_depth = 1
+
+        if pushed_block:
+            walk_stack.append(("exit_el", t))
+        children: list[object] = node_obj[2]  # type: ignore[assignment]
+        for ch in reversed(children):
+            walk_stack.append(("enter", ch))
+
+    while b_stack:
+        flush_top()
+        b_stack.pop()
+    return leaves
 
 
 def simulate_pdf_pages_and_admission(
@@ -1424,6 +1503,45 @@ def verify_fixed_point_geometry_vectors() -> None:
     require(
         nul_100_leaves == [("html:list_item", "\ufffd" * 100)] and len(nul_100_html.encode("utf-8")) == 143,
         "143-byte blockquote/ul/li with 100 NULs must emit one 300-byte U+FFFD leaf",
+    )
+    # Parsed-element `<body>` root selection controls (comments, attributes, tag prefixes, excluded `<template><body>`, and second `<body>`)
+    require(
+        extract_html_leaves_v0("<!-- <body> --><p>A</p>") == [("html:paragraph", "A")],
+        "comment containing <body> must not suppress root extraction",
+    )
+    require(
+        extract_html_leaves_v0('<p title="<body">A</p>') == [("html:paragraph", "A")],
+        "attribute containing <body must not suppress root extraction",
+    )
+    require(
+        extract_html_leaves_v0("<bodyguard><p>A</p></bodyguard>") == [("html:paragraph", "A")],
+        "<bodyguard> prefix tag must not match <body>",
+    )
+    require(
+        extract_html_leaves_v0("<body><p>First</p></body><body><p>Second</p></body>") == [("html:paragraph", "First")],
+        "only the first parsed <body> element is extracted",
+    )
+    # Excluded subtree unmatched-end-tag & self-closing non-void `<template/>` controls
+    require(
+        extract_html_leaves_v0("<template></span><p>Secret</p></template><p>Visible</p>") == [("html:paragraph", "Visible")],
+        "unmatched end tag inside <template> must not prematurely end excluded subtree",
+    )
+    require(
+        extract_html_leaves_v0("<noscript></div><p>Fallback</p></noscript><p>Main</p>") == [("html:paragraph", "Main")],
+        "unmatched end tag inside <noscript> must not prematurely end excluded subtree",
+    )
+    require(
+        extract_html_leaves_v0("<div><template><p>Hidden</p></div></template><p>After</p></div>") == [("html:paragraph", "After")],
+        "stray outer end tag inside <template> must not close enclosing <div> or leak hidden template text",
+    )
+    require(
+        extract_html_leaves_v0("<template/><p>InsideUnclosedTemplate</p>") == [],
+        "HTML5 non-void <template/> ignores trailing slash and remains open as excluded subtree",
+    )
+    # Preformatted `<pre>` combined trailing whitespace + LF stripping while preserving leading indentation
+    require(
+        extract_html_leaves_v0("<pre>    X\n   \t\n  </pre>") == [("html:code", "    X")],
+        "<pre> ending with LF + whitespace-only lines must strip combined trailing whitespace while preserving leading indentation",
     )
 
 
@@ -5824,6 +5942,39 @@ def main() -> None:
     nul_html_rec["format"] = {"family": "text", "kind": "html"}
     nul_html_rec["input_bytes"] = len(nul_html_src.encode("utf-8"))  # 143 bytes -> 1 disjoint 300-byte leaf passes 3x floor!
     check_ok_bundle_semantics("html-143byte-100nul-disjoint-ok", nul_html_rec, nul_html_doc, def_lim)
+
+    # Source-derived `<pre>    X\n </pre>` and `<!-- <body> --><p>A</p>` complete bundle validation through check_ok_bundle_semantics
+    for h_lbl, h_raw in (
+        ("html-pre-lf-trailing-space-ok", "<pre>    X\n \t\n </pre>"),
+        ("html-comment-body-ok", "<!-- <body> --><p>A</p>"),
+    ):
+        h_lvs = extract_html_leaves_v0(h_raw)
+        h_txt = "\n".join(t for _, t in h_lvs)
+        h_blks: list[dict[str, object]] = []
+        h_off = 0
+        for idx_h, (hk, ht) in enumerate(h_lvs):
+            hb = len(ht.encode("utf-8"))
+            st_h = 0 if idx_h == 0 else h_off + 1
+            en_h = st_h + hb
+            h_off = en_h
+            h_blks.append(
+                {
+                    "id": f"b{idx_h}",
+                    "kind": hk,
+                    "text": ht,
+                    "doc_text_range": {"start_byte": st_h, "end_byte": en_h},
+                    "loc": {"kind": "html:locator", "index": idx_h},
+                }
+            )
+        h_doc_obj: dict[str, object] = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "complete", "reasons": []},
+            "text": h_txt,
+            "blocks": h_blks,
+        }
+        h_rec_obj: dict[str, object] = copy.deepcopy(nul_html_rec)
+        h_rec_obj["input_bytes"] = len(h_raw.encode("utf-8"))
+        check_ok_bundle_semantics(h_lbl, h_rec_obj, h_doc_obj, def_lim)
 
     # Tree-capability refusal matrix controls (ADR-0007 v0.2.0: Phase-1 max_input_bytes precedence preserved on Go markdown/html!)
     go_md_not_impl_ok = copy.deepcopy(ex4_rec)
