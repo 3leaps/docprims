@@ -699,38 +699,65 @@ def check_normalized_ooxml_part(part: str, required_prefix: str, label: str) -> 
     require(part.startswith(required_prefix), f"{label}: loc.part {part!r} outside {required_prefix!r}")
 
 
-def decode_docx_paragraph_xml(p_xml: str) -> str | None:
+def decode_docx_paragraphs_xml(xml_fragment: str) -> list[str]:
+    """Boundary-aware DOCX <w:p> extraction: flushes outer <w:p> buffer at nested <w:txbxContent><w:p> start
+    and resumes/flushes at outer </w:p> so paragraphs never interleave (§2.2)."""
     ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    p_tag = f"{ns_w}p"
     skipped = {f"{ns_w}del", f"{ns_w}moveFrom", f"{ns_w}instrText"}
-    root = ET.fromstring(p_xml)
-    buf: list[str] = []
+    root = ET.fromstring(xml_fragment)
+    emitted: list[str] = []
+    p_stack: list[list[str]] = []
+
+    def flush_buf(buf: list[str]) -> None:
+        if not buf:
+            return
+        cleaned = filter_hygiene("".join(buf)).strip(TRIM_WS)
+        buf.clear()
+        if cleaned != "":
+            emitted.append(cleaned)
 
     def walk(el: ET.Element) -> None:
         if el.tag in skipped:
             return
-        if el.tag == f"{ns_w}t":
-            buf.append(el.text or "")
+        if el.tag == p_tag:
+            # Flush any open outer paragraph prefix before entering nested <w:p>
+            if p_stack:
+                flush_buf(p_stack[-1])
+            p_stack.append([])
+            for ch in el:
+                walk(ch)
+            flush_buf(p_stack.pop())
             return
-        if el.tag == f"{ns_w}tab":
-            buf.append("\t")
-            return
-        if el.tag in (f"{ns_w}br", f"{ns_w}cr"):
-            buf.append("\n")
-            return
-        if el.tag == f"{ns_w}noBreakHyphen":
-            buf.append("-")
-            return
-        if el.tag == f"{ns_w}softHyphen":
-            buf.append("\u00ad")
-            return
-        if el.tag == f"{ns_w}sym":
-            return
+        if p_stack:
+            cur = p_stack[-1]
+            if el.tag == f"{ns_w}t":
+                cur.append(el.text or "")
+                return
+            if el.tag == f"{ns_w}tab":
+                cur.append("\t")
+                return
+            if el.tag in (f"{ns_w}br", f"{ns_w}cr"):
+                cur.append("\n")
+                return
+            if el.tag == f"{ns_w}noBreakHyphen":
+                cur.append("-")
+                return
+            if el.tag == f"{ns_w}softHyphen":
+                cur.append("\u00ad")
+                return
+            if el.tag == f"{ns_w}sym":
+                return
         for ch in el:
             walk(ch)
 
     walk(root)
-    cleaned = filter_hygiene("".join(buf)).strip(TRIM_WS)
-    return cleaned if cleaned != "" else None
+    return emitted
+
+
+def decode_docx_paragraph_xml(p_xml: str) -> str | None:
+    paras = decode_docx_paragraphs_xml(p_xml)
+    return paras[0] if paras else None
 
 
 def check_xml_depth_1based(xml_text: str, max_object_depth: int) -> int:
@@ -1142,6 +1169,19 @@ def verify_fixed_point_geometry_vectors() -> None:
         "</w:p>"
     )
     require(docx_p == "moved-here", f"DOCX w:moveFrom exclusion mismatch: {docx_p!r}")
+    nested_txbx_paras = decode_docx_paragraphs_xml(
+        '<w:body xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:p>"
+        "<w:r><w:t>Before</w:t></w:r>"
+        "<w:r><w:txbxContent><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:txbxContent></w:r>"
+        "<w:r><w:t>After</w:t></w:r>"
+        "</w:p>"
+        "</w:body>"
+    )
+    require(
+        nested_txbx_paras == ["Before", "Inner", "After"],
+        f"DOCX nested <w:txbxContent><w:p> boundary flush failed: {nested_txbx_paras!r}",
+    )
     require(
         normalize_ooxml_part_target("xl", "worksheets/../worksheets/./sheet1.xml") == "xl/worksheets/sheet1.xml",
         "OOXML relative part normalization failed",
@@ -1252,7 +1292,13 @@ def check_document_invariants(
 
     quality: dict[str, object] = doc["quality"]  # type: ignore[assignment]
     reasons: list[str] = quality["reasons"]  # type: ignore[assignment]
+    require(len(reasons) == len(set(reasons)), f"{label}: duplicate entries in quality.reasons: {reasons}")
     require(reasons == sorted(reasons), f"{label}: quality.reasons not in ascending ASCII order: {reasons}")
+    expected_q_status = "complete" if not reasons else "partial"
+    require(
+        quality.get("status") == expected_q_status,
+        f"{label}: quality.status {quality.get('status')!r} inconsistent with reasons {reasons}",
+    )
 
     if "limit_truncated" not in reasons:
         require(cutoff_cause == "none", f"{label}: non-truncated document given cutoff_cause={cutoff_cause}")
@@ -1506,11 +1552,25 @@ def check_document_invariants(
         completed_image_only = False
         has_unmapped = False
         for idx, p in enumerate(pages_list, start=1):
+            require(
+                is_exact_int(p.get("width_mpt"))
+                and p["width_mpt"] >= 1
+                and is_exact_int(p.get("height_mpt"))
+                and p["height_mpt"] >= 1,
+                f"{label}: page {idx} non-positive dimensions ({p.get('width_mpt')}, {p.get('height_mpt')})",
+            )
+            require(p.get("rotation_deg") in (0, 90, 180, 270), f"{label}: page {idx} invalid rotation {p.get('rotation_deg')}")
+            for cnt_key in ("line_count", "utf8_bytes", "scalar_count", "image_count", "unmapped_glyph_count"):
+                require(is_exact_int(p.get(cnt_key)) and p[cnt_key] >= 0, f"{label}: page {idx} bad {cnt_key}={p.get(cnt_key)}")
             if expected_format_kind == "pptx":
                 require(p["rotation_deg"] == 0, f"{label}: pptx slide {idx} must have rotation_deg=0, got {p['rotation_deg']}")
                 require(
                     p["unmapped_glyph_count"] == 0,
                     f"{label}: pptx slide {idx} must have unmapped_glyph_count=0, got {p['unmapped_glyph_count']}",
+                )
+                require(
+                    p["width_mpt"] == pages_list[0]["width_mpt"] and p["height_mpt"] == pages_list[0]["height_mpt"],
+                    f"{label}: pptx slide {idx} dimensions ({p['width_mpt']}x{p['height_mpt']}) disagree with presentation slide 1 ({pages_list[0]['width_mpt']}x{pages_list[0]['height_mpt']})",
                 )
             if p["unmapped_glyph_count"] > 0:
                 has_unmapped = True
@@ -1542,6 +1602,17 @@ def check_document_invariants(
             require("undecodable_glyphs" in reasons, f"{label}: unmapped glyphs missing undecodable_glyphs reason")
         else:
             require("undecodable_glyphs" not in reasons, f"{label}: spurious undecodable_glyphs reason")
+        if expected_format_kind == "pdf" and "uncertain_reading_order" in reasons:
+            # Per §4.4–4.5, uncertain_reading_order requires >= 1 surviving ink glyph (G_ink) on a walked page.
+            # Any completed page with line_count == 0 had 0 surviving ink glyphs; only a page with line_count > 0
+            # or a final walked page interrupted by mid-page output truncation (which had >= 1 candidate line) can have G_ink.
+            can_have_ink_glyph = any(p["line_count"] > 0 for p in pages_list) or (
+                cutoff_cause == "mid_page" and total_pages >= 1
+            )
+            require(
+                can_have_ink_glyph,
+                f"{label}: spurious uncertain_reading_order with zero emitted lines and no mid-page line cutoff",
+            )
 
 
 def check_coverage_profile(
@@ -1670,6 +1741,25 @@ def check_coverage_profile(
     return resolved_cause
 
 
+VALID_FORMAT_FAMILIES: dict[str, set[str]] = {
+    "pdf": {"pdf"},
+    "ooxml": {"docx", "xlsx", "pptx"},
+    "text": {"markdown", "html", "xml"},
+    "unknown": {"unknown"},
+}
+
+
+def check_format_descriptor(stem: str, fmt: dict[str, object], *, allow_unknown: bool) -> tuple[str, str]:
+    fam = str(fmt.get("family", ""))
+    knd = str(fmt.get("kind", ""))
+    require(fam in VALID_FORMAT_FAMILIES and knd in VALID_FORMAT_FAMILIES[fam], f"{stem}: invalid format {fmt}")
+    if not allow_unknown:
+        require(fam != "unknown", f"{stem}: outcome='ok' forbids format.family='unknown'")
+    if fam != "pdf":
+        require("container_version" not in fmt, f"{stem}: non-pdf format forbids container_version")
+    return fam, knd
+
+
 def check_ok_bundle_semantics(
     stem: str,
     rec: dict[str, object],
@@ -1678,7 +1768,17 @@ def check_ok_bundle_semantics(
     cov: dict[str, object] | None = None,
     expected_subject_uri: str | None = None,
 ) -> None:
-    fmt_kind = str(rec["format"]["kind"])  # type: ignore[index]
+    require(rec.get("outcome") == "ok" and "refusal" not in rec, f"{stem}: bad ok receipt envelope")
+    fmt_family, fmt_kind = check_format_descriptor(stem, rec["format"], allow_unknown=False)  # type: ignore[arg-type]
+    posture: dict[str, object] = rec["security_posture"]  # type: ignore[assignment]
+    if posture.get("state") == "unencrypted":
+        require(set(posture.keys()) == {"state"}, f"{stem}: extra fields on unencrypted posture")
+    elif posture.get("state") == "encrypted":
+        require(fmt_family == "pdf", f"{stem}: encrypted outcome='ok' restricted to pdf")
+        _require_authenticated_pdf_posture(stem, posture)
+    else:
+        raise ControlFailure(f"{stem}: outcome='ok' forbids security_posture.state={posture.get('state')!r}")
+
     rec_q: dict[str, object] = rec["quality"]  # type: ignore[assignment]
     require(rec_q["reasons"] == sorted(rec_q["reasons"]), f"{stem}: receipt quality.reasons unsorted")  # type: ignore[arg-type]
     require(rec["quality"] == doc["quality"], f"{stem}: receipt.quality != document.quality")
@@ -1714,12 +1814,6 @@ def check_ok_bundle_semantics(
             len(pages) <= budgets["max_pages"],
             f"{stem}: walked pages ({len(pages)}) > budgets.max_pages ({budgets['max_pages']})",
         )
-        if fmt_kind == "pdf":
-            min_glyphs = sum(p["line_count"] + p["unmapped_glyph_count"] for p in pages)
-            require(
-                min_glyphs <= budgets["max_positioned_glyphs"],
-                f"{stem}: observed glyph lower bound ({min_glyphs}) > budgets.max_positioned_glyphs ({budgets['max_positioned_glyphs']})",
-            )
         require(cov is not None and expected_subject_uri is not None, f"{stem}: paginated ok bundle missing coverage")
         resolved_cause = check_coverage_profile(
             stem,
@@ -1729,6 +1823,18 @@ def check_ok_bundle_semantics(
             lim_obj=lim_obj,
         )
         check_document_invariants(doc, fmt_kind, f"{stem}.document.json", cutoff_cause=resolved_cause)
+        if fmt_kind == "pdf":
+            min_glyphs = sum(
+                max(p["line_count"], 1 if (resolved_cause == "mid_page" and idx == len(pages)) else 0)
+                + p["unmapped_glyph_count"]
+                for idx, p in enumerate(pages, start=1)
+            )
+            if "uncertain_reading_order" in reasons:
+                min_glyphs = max(min_glyphs, 1)
+            require(
+                min_glyphs <= budgets["max_positioned_glyphs"],
+                f"{stem}: observed glyph lower bound ({min_glyphs}) > budgets.max_positioned_glyphs ({budgets['max_positioned_glyphs']})",
+            )
     else:
         require(cov is None, f"{stem}: non-paginated bundle unexpected coverage")
         resolved_cause = "mid_page" if "limit_truncated" in reasons else "none"
@@ -1935,6 +2041,64 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
             )
 
 
+def check_bundle_directory_semantics(
+    receipts_by_stem: dict[str, tuple[dict[str, object], str]],
+    docs_by_stem: dict[str, tuple[dict[str, object], str]],
+    covs_by_stem: dict[str, dict[str, object]],
+    limits_by_id: dict[tuple[str, int], tuple[dict[str, object], str]],
+) -> None:
+    """Validate an entire bundle set in memory: ensures every document and coverage artifact belongs to an
+    outcome=='ok' receipt (zero orphan document/coverage artifacts on refused or missing receipts) and every
+    limits profile is referenced."""
+    seen_doc_stems: set[str] = set()
+    seen_cov_stems: set[str] = set()
+    used_limits: set[tuple[str, int]] = set()
+
+    for stem, (rec, rec_jcs_hex) in sorted(receipts_by_stem.items()):
+        lp: dict[str, object] = rec["limits_profile"]  # type: ignore[assignment]
+        key = (str(lp["profile_id"]), int(lp["revision"]))  # type: ignore[arg-type]
+        require(key in limits_by_id, f"{stem}: unknown limits_profile {key}")
+        used_limits.add(key)
+        lim_obj, lim_jcs_sha = limits_by_id[key]
+        require(
+            lp["effective_limits_jcs_sha256"] == lim_jcs_sha,
+            f"{stem}: effective_limits_jcs_sha256 mismatch ({lp['effective_limits_jcs_sha256']} != {lim_jcs_sha})",
+        )
+
+        if rec["outcome"] == "ok":
+            require(stem in docs_by_stem, f"{stem}: missing paired document {stem}.document.json")
+            seen_doc_stems.add(stem)
+            doc, doc_jcs_sha = docs_by_stem[stem]
+            require(rec["document_jcs_sha256"] == doc_jcs_sha, f"{stem}: document_jcs_sha256 mismatch")
+            fmt_kind = str(rec["format"]["kind"])  # type: ignore[index]
+            if fmt_kind in ("pdf", "pptx"):
+                require(stem in covs_by_stem, f"{stem}: paginated ok bundle missing {stem}.coverage.json")
+                seen_cov_stems.add(stem)
+                cov = covs_by_stem[stem]
+                expected_subject_uri = f"urn:docprims:receipt:{rec_jcs_hex}"
+                check_ok_bundle_semantics(stem, rec, doc, lim_obj, cov=cov, expected_subject_uri=expected_subject_uri)
+            else:
+                require(stem not in covs_by_stem, f"{stem}: non-paginated bundle unexpected coverage artifact")
+                check_ok_bundle_semantics(stem, rec, doc, lim_obj)
+        else:
+            require(
+                stem not in docs_by_stem,
+                f"{stem}: refused bundle must not have orphan {stem}.document.json",
+            )
+            require(
+                stem not in covs_by_stem,
+                f"{stem}: refused bundle must not have orphan {stem}.coverage.json",
+            )
+            check_refused_bundle_semantics(stem, rec, lim_obj)
+
+    orphan_docs = sorted(set(docs_by_stem.keys()) - seen_doc_stems)
+    require(not orphan_docs, f"orphan document artifacts without ok receipt: {orphan_docs}")
+    orphan_covs = sorted(set(covs_by_stem.keys()) - seen_cov_stems)
+    require(not orphan_covs, f"orphan coverage artifacts without paginated ok receipt: {orphan_covs}")
+    unused_limits = sorted(set(limits_by_id.keys()) - used_limits)
+    require(not unused_limits, f"unreferenced limits profiles in examples: {unused_limits}")
+
+
 def check_bundle_tie_out(
     stem: str,
     rec_path: Path,
@@ -1951,16 +2115,16 @@ def check_bundle_tie_out(
     )
 
     fmt_kind = str(rec["format"]["kind"])  # type: ignore[index]
+    doc_path = EXAMPLES / f"{stem}.document.json"
+    cov_path = EXAMPLES / f"{stem}.coverage.json"
 
     if rec["outcome"] == "ok":
-        doc_path = EXAMPLES / f"{stem}.document.json"
         require(doc_path.exists(), f"{stem}: missing paired document {doc_path.name}")
         doc = read_json(doc_path)
         require(
             rec["document_jcs_sha256"] == jcs_digest_via_goneat(doc_path),
             f"{stem}: document_jcs_sha256 mismatch",
         )
-        cov_path = EXAMPLES / f"{stem}.coverage.json"
         if fmt_kind in ("pdf", "pptx"):
             require(cov_path.exists(), f"{stem}: paginated ok bundle missing {cov_path.name}")
             cov = read_json(cov_path)
@@ -1970,6 +2134,8 @@ def check_bundle_tie_out(
             require(not cov_path.exists(), f"{stem}: non-paginated bundle unexpected coverage file")
             check_ok_bundle_semantics(stem, rec, doc, lim_obj)
     else:
+        require(not doc_path.exists(), f"{stem}: refused bundle must not have paired {doc_path.name}")
+        require(not cov_path.exists(), f"{stem}: refused bundle must not have paired {cov_path.name}")
         check_refused_bundle_semantics(stem, rec, lim_obj)
 
 
@@ -2000,23 +2166,37 @@ def main() -> None:
         goneat_validate_schema(s)
 
     limits_by_id: dict[tuple[str, int], tuple[Path, dict[str, object], str]] = {}
+    mem_limits_by_id: dict[tuple[str, int], tuple[dict[str, object], str]] = {}
     for lim_file in [EXAMPLES / "default-limits.json"] + sorted(EXAMPLES.glob("*.limits.json")):
         assert_valid(limits_schema, lim_file)
         lim_obj = read_json(lim_file)
         key = (str(lim_obj["profile_id"]), int(lim_obj["revision"]))  # type: ignore[arg-type]
-        limits_by_id[key] = (lim_file, lim_obj, jcs_digest_via_goneat(lim_file))
+        require(key not in limits_by_id, f"duplicate limits profile key {key}")
+        lim_sha = jcs_digest_via_goneat(lim_file)
+        limits_by_id[key] = (lim_file, lim_obj, lim_sha)
+        mem_limits_by_id[key] = (lim_obj, lim_sha)
 
+    mem_docs_by_stem: dict[str, tuple[dict[str, object], str]] = {}
     for doc_file in sorted(EXAMPLES.glob("*.document.json")):
         assert_valid(doc_schema, doc_file)
+        d_stem = doc_file.name[: -len(".document.json")]
+        mem_docs_by_stem[d_stem] = (read_json(doc_file), jcs_digest_via_goneat(doc_file))
 
+    mem_covs_by_stem: dict[str, dict[str, object]] = {}
     for cov_file in sorted(EXAMPLES.glob("*.coverage.json")):
         assert_valid(CRUCIBLE_COV_SCHEMA, cov_file)
+        c_stem = cov_file.name[: -len(".coverage.json")]
+        mem_covs_by_stem[c_stem] = read_json(cov_file)
 
+    mem_receipts_by_stem: dict[str, tuple[dict[str, object], str]] = {}
     for rec_file in sorted(EXAMPLES.glob("*.receipt.json")):
         assert_valid(receipt_schema, rec_file)
         rec = read_json(rec_file)
         stem = rec_file.name[: -len(".receipt.json")]
         check_bundle_tie_out(stem, rec_file, rec, limits_by_id)
+        mem_receipts_by_stem[stem] = (rec, jcs_hex_via_goneat(rec_file))
+
+    check_bundle_directory_semantics(mem_receipts_by_stem, mem_docs_by_stem, mem_covs_by_stem, mem_limits_by_id)
 
     # === Negative Controls (Schema + Semantic Tie-Outs, EPR-0002) ===
     ex1_doc = read_json(EXAMPLES / "ex1-two-page-multibyte.document.json")
@@ -2785,7 +2965,7 @@ def main() -> None:
     bad_lim_unknown["budgets"]["unknown_budget"] = 10  # type: ignore[index]
     assert_invalid_schema_obj(limits_schema, bad_lim_unknown, "unknown budget field")
 
-    # N15: Cross-artifact digest tie-out mutation
+    # N15: Cross-artifact digest tie-out, impossible uncertain_reading_order, PPTX slide-dimension consistency, and orphan artifact controls
     bad_tie = copy.deepcopy(ex1_rec)
     bad_tie["limits_profile"]["effective_limits_jcs_sha256"] = "sha256:" + "00" * 32  # type: ignore[index]
     assert_semantic_failure(
@@ -2796,6 +2976,89 @@ def main() -> None:
             limits_by_id,
         ),
         "tampered effective_limits_jcs_sha256",
+    )
+
+    # Spurious uncertain_reading_order on zero-walked-page (max_pages=0) or completed zero-line PDF
+    bad_ex8_uncertain = copy.deepcopy(ex8_doc)
+    bad_ex8_uncertain["quality"] = {"status": "partial", "reasons": ["limit_truncated", "uncertain_reading_order"]}
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_ex8_uncertain, "pdf", "ex8-zero-pages-uncertain", cutoff_cause="max_pages"),
+        "uncertain_reading_order on max_pages=0 zero-walked-page PDF rejected",
+    )
+    bad_blank_uncertain = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["uncertain_reading_order"]},
+        "text": "",
+        "pages": [
+            {
+                "page": 1,
+                "width_mpt": 612000,
+                "height_mpt": 792000,
+                "rotation_deg": 0,
+                "line_count": 0,
+                "utf8_bytes": 0,
+                "scalar_count": 0,
+                "image_count": 0,
+                "unmapped_glyph_count": 0,
+            }
+        ],
+        "blocks": [],
+    }
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_blank_uncertain, "pdf", "completed-blank-page-uncertain"),
+        "uncertain_reading_order on completed blank zero-line PDF rejected",
+    )
+
+    # PPTX multi-slide dimension consistency (both width_mpt and height_mpt must agree across presentation slides)
+    two_slide_pptx = copy.deepcopy(base_pptx_ok)
+    two_slide_pptx["pages"].append(  # type: ignore[attr-defined]
+        {
+            "page": 2,
+            "width_mpt": 960000,
+            "height_mpt": 540000,
+            "rotation_deg": 0,
+            "line_count": 0,
+            "utf8_bytes": 0,
+            "scalar_count": 0,
+            "image_count": 0,
+            "unmapped_glyph_count": 0,
+        }
+    )
+    check_document_invariants(two_slide_pptx, "pptx", "valid-two-slide-pptx")
+    bad_pptx_width = copy.deepcopy(two_slide_pptx)
+    bad_pptx_width["pages"][1]["width_mpt"] = 961000  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_pptx_width, "pptx", "pptx-mismatched-slide-width"),
+        "pptx mismatched slide width_mpt (960000 vs 961000) rejected",
+    )
+    bad_pptx_height = copy.deepcopy(two_slide_pptx)
+    bad_pptx_height["pages"][1]["height_mpt"] = 541000  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_pptx_height, "pptx", "pptx-mismatched-slide-height"),
+        "pptx mismatched slide height_mpt (540000 vs 541000) rejected",
+    )
+
+    # Orphan document/coverage artifacts when a receipt flips to outcome=='refused'
+    mut_receipts_ex6_refused = copy.deepcopy(mem_receipts_by_stem)
+    refused_ex6 = copy.deepcopy(mut_receipts_ex6_refused["ex6-xlsx-sparse-rows"][0])
+    del refused_ex6["document_jcs_sha256"]
+    del refused_ex6["quality"]
+    refused_ex6["outcome"] = "refused"
+    refused_ex6["refusal"] = {"kind": "malformed", "code": "invalid_xml"}
+    mut_receipts_ex6_refused["ex6-xlsx-sparse-rows"] = (refused_ex6, "00" * 32)
+    assert_semantic_failure(
+        lambda: check_bundle_directory_semantics(
+            mut_receipts_ex6_refused, mem_docs_by_stem, mem_covs_by_stem, mem_limits_by_id
+        ),
+        "refused receipt leaving orphan paired .document.json rejected",
+    )
+    mut_covs_orphan = copy.deepcopy(mem_covs_by_stem)
+    mut_covs_orphan["ex3a-cap50-refuse"] = copy.deepcopy(ex1_cov)
+    assert_semantic_failure(
+        lambda: check_bundle_directory_semantics(
+            mem_receipts_by_stem, mem_docs_by_stem, mut_covs_orphan, mem_limits_by_id
+        ),
+        "refused receipt leaving orphan paired .coverage.json rejected",
     )
 
     total_neg = SCHEMA_NEG_CONTROLS + SEMANTIC_NEG_CONTROLS
