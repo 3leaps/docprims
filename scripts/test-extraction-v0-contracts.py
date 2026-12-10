@@ -239,7 +239,7 @@ def transform_pt(x_upt: int, y_upt: int, m: tuple[int, int, int, int, int, int])
 def apply_user_unit(
     raw_box_upt: tuple[int, int, int, int], user_unit_scaled: int
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int, int, int]]:
-    require(0 < user_unit_scaled <= 75_000_000, f"invalid /UserUnit scaled={user_unit_scaled}")
+    require(0 < user_unit_scaled <= 75_000_000_000, f"invalid /UserUnit scaled={user_unit_scaled}")
     scaled_box = tuple(round_div(c * user_unit_scaled, SCALE) for c in raw_box_upt)
     ctm_0 = (user_unit_scaled, 0, 0, user_unit_scaled, 0, 0)
     return scaled_box, ctm_0  # type: ignore[return-value]
@@ -301,6 +301,98 @@ def check_glyph_expansion_bound(scalars: str, component_count: int = 1, is_cmap:
     require(component_count <= 32 and len(scalars) <= 32, f"{err} (components={component_count}, scalars={len(scalars)})")
 
 
+class CompactCMapTable:
+    """Compact sorted interval CMap representation (no per-code range expansion, <= 65536 records)."""
+
+    def __init__(self) -> None:
+        self.record_count = 0
+        # Intervals keyed by byte_len: list of (lo, hi, prefix_scalars, last_scalar_or_None)
+        self.by_len: dict[int, list[tuple[int, int, str, int | None]]] = {1: [], 2: [], 3: [], 4: []}
+
+    def add_bfrange_string(self, src_lo_hex: str, src_hi_hex: str, dst_scalars: str) -> None:
+        require(len(src_lo_hex) == len(src_hi_hex) and len(src_lo_hex) % 2 == 0, "malformed: invalid_cmap hex len")
+        byte_len = len(src_lo_hex) // 2
+        require(1 <= byte_len <= 4, f"malformed: invalid_cmap byte_len={byte_len}")
+        lo = int(src_lo_hex, 16)
+        hi = int(src_hi_hex, 16)
+        require(lo <= hi, "malformed: invalid_cmap inverted bfrange")
+        check_glyph_expansion_bound(dst_scalars, component_count=1, is_cmap=True)
+        self.record_count += 1
+        require(self.record_count <= 65_536, "malformed: invalid_cmap > 65536 mapping records")
+        if dst_scalars == "":
+            entry = (lo, hi, "", None)
+        else:
+            entry = (lo, hi, dst_scalars[:-1], ord(dst_scalars[-1]))
+        # Last-definition-wins interval split without per-code expansion
+        updated: list[tuple[int, int, str, int | None]] = []
+        for e_lo, e_hi, e_pre, e_last in self.by_len[byte_len]:
+            if e_hi < lo or e_lo > hi:
+                updated.append((e_lo, e_hi, e_pre, e_last))
+            else:
+                if e_lo < lo:
+                    updated.append((e_lo, lo - 1, e_pre, e_last))
+                if e_hi > hi:
+                    shift = (hi + 1) - e_lo
+                    new_last = None if e_last is None else e_last + shift
+                    updated.append((hi + 1, e_hi, e_pre, new_last))
+        updated.append(entry)
+        updated.sort(key=lambda r: r[0])
+        self.by_len[byte_len] = updated
+
+    def lookup(self, byte_len: int, code: int) -> str | None:
+        intervals = self.by_len.get(byte_len, [])
+        if not intervals:
+            return None
+        starts = [r[0] for r in intervals]
+        idx = bisect.bisect_right(starts, code) - 1
+        if idx < 0:
+            return None
+        lo, hi, pre, last_cp = intervals[idx]
+        if code > hi:
+            return None
+        if last_cp is None:
+            return ""
+        mapped_cp = last_cp + (code - lo)
+        require(
+            0 <= mapped_cp <= 0x10FFFF and not (0xD800 <= mapped_cp <= 0xDFFF),
+            f"malformed: invalid_cmap mapped scalar out of range U+{mapped_cp:04X}",
+        )
+        return pre + chr(mapped_cp)
+
+
+class CompactCIDWidthTable:
+    """Compact interval CID /W width table (no per-CID range expansion, <= 65536 records)."""
+
+    def __init__(self, default_w_scaled: int = 1000 * SCALE) -> None:
+        self.default_w = default_w_scaled
+        self.record_count = 0
+        self.intervals: list[tuple[int, int, int]] = []
+
+    def add_range(self, c_first: int, c_last: int, w_scaled: int) -> None:
+        require(0 <= c_first <= c_last <= 65_535, "malformed: invalid_pdf_object bad CID /W range")
+        self.record_count += 1
+        require(self.record_count <= 65_536, "malformed: invalid_pdf_object > 65536 CID /W records")
+        updated: list[tuple[int, int, int]] = []
+        for e_lo, e_hi, e_w in self.intervals:
+            if e_hi < c_first or e_lo > c_last:
+                updated.append((e_lo, e_hi, e_w))
+            else:
+                if e_lo < c_first:
+                    updated.append((e_lo, c_first - 1, e_w))
+                if e_hi > c_last:
+                    updated.append((c_last + 1, e_hi, e_w))
+        updated.append((c_first, c_last, w_scaled))
+        updated.sort(key=lambda r: r[0])
+        self.intervals = updated
+
+    def lookup(self, cid: int) -> int:
+        starts = [r[0] for r in self.intervals]
+        idx = bisect.bisect_right(starts, cid) - 1
+        if idx >= 0 and self.intervals[idx][0] <= cid <= self.intervals[idx][1]:
+            return self.intervals[idx][2]
+        return self.default_w
+
+
 def assemble_line_with_space_midpoints(
     items: list[tuple[int, int, int, int, str]],
     space_boxes: list[tuple[int, int]],
@@ -309,7 +401,6 @@ def assemble_line_with_space_midpoints(
     ordered = sorted(items, key=lambda it: (it[0], it[3]))
     mids_2x = sorted(w0 + w1 for w0, w1 in space_boxes)
     out: list[str] = []
-    sp_cursor = 0
     for idx, item in enumerate(ordered):
         if idx > 0:
             prev = ordered[idx - 1]
@@ -321,9 +412,10 @@ def assemble_line_with_space_midpoints(
                 if not need_space and mids_2x:
                     lo = 2 * a_x1
                     hi = 2 * b_x0
-                    sp_cursor = bisect.bisect_left(mids_2x, lo, sp_cursor)
-                    if sp_cursor < len(mids_2x) and mids_2x[sp_cursor] <= hi:
-                        need_space = True
+                    if lo <= hi:
+                        sp_idx = bisect.bisect_left(mids_2x, lo)
+                        if sp_idx < len(mids_2x) and mids_2x[sp_idx] <= hi:
+                            need_space = True
                 if need_space:
                     out.append(" ")
         out.append(item[4])
@@ -340,16 +432,51 @@ def parse_col_1based(cell_ref: str) -> int:
     return col
 
 
-def decode_xlsx_row_xml(row_xml: str, shared_strings: list[str] | None = None) -> list[str] | None:
+def prepare_shared_strings(raw_entries: list[str]) -> list[tuple[str, int, bool]]:
+    """Pre-normalize sharedStrings once: returns (normalized_str, utf8_byte_len, has_non_ws)."""
+    out: list[tuple[str, int, bool]] = []
+    for raw in raw_entries:
+        norm = filter_hygiene(raw).replace("\t", " ").replace("\n", " ")
+        out.append((norm, len(norm.encode("utf-8")), norm.strip(TRIM_WS) != ""))
+    return out
+
+
+def decode_and_admit_xlsx_row_xml(
+    row_xml: str,
+    *,
+    shared_table: list[tuple[str, int, bool]] | None = None,
+    emitted_blocks: int = 0,
+    emitted_bytes: int = 0,
+    max_blocks: int = 50_000,
+    max_output_bytes: int = 52_428_800,
+    overflow_policy: str = "refuse",
+) -> tuple[list[str] | None, bool, int]:
+    """Decode <row> with pre-materialization shared-string byte accounting.
+    Returns (cells_or_None, truncated_stop, copied_shared_bytes)."""
     root = ET.fromstring(row_xml)
     prev_col = 0
-    by_col: dict[int, str] = {}
+    # Store lightweight descriptors: col -> (is_shared, index_or_str, utf8_len, has_non_ws)
+    descriptors: dict[int, tuple[bool, int | str, int, bool]] = {}
     for c_el in root.findall("c"):
         ref = c_el.get("r")
         col = parse_col_1based(ref) if ref is not None else prev_col + 1
-        require(col > prev_col, f"malformed: invalid_xml duplicate or non-increasing column {col} after {prev_col}")
+        require(
+            prev_col < col <= 16384,
+            f"malformed: invalid_xml column out of range or non-increasing ({col} after {prev_col})",
+        )
         prev_col = col
         ctype = c_el.get("t", "n")
+        if ctype == "s":
+            v_el = c_el.find("v")
+            idx = int((v_el.text or "").strip()) if v_el is not None else -1
+            require(
+                shared_table is not None and 0 <= idx < len(shared_table),
+                f"malformed: invalid_xml out-of-range shared string {idx}",
+            )
+            _, s_len, s_non_ws = shared_table[idx]  # type: ignore[index]
+            descriptors[col] = (True, idx, s_len, s_non_ws)
+            continue
+
         raw_val = ""
         if ctype == "inlineStr":
             is_el = c_el.find("is")
@@ -364,14 +491,6 @@ def decode_xlsx_row_xml(row_xml: str, shared_strings: list[str] | None = None) -
                         for t_desc in child.iter("t"):
                             parts.append(t_desc.text or "")
                 raw_val = "".join(parts)
-        elif ctype == "s":
-            v_el = c_el.find("v")
-            idx = int((v_el.text or "").strip()) if v_el is not None else -1
-            require(
-                shared_strings is not None and 0 <= idx < len(shared_strings),
-                f"malformed: invalid_xml out-of-range shared string {idx}",
-            )
-            raw_val = shared_strings[idx]  # type: ignore[index]
         elif ctype == "b":
             v_el = c_el.find("v")
             v_txt = (v_el.text or "") if v_el is not None else ""
@@ -381,54 +500,241 @@ def decode_xlsx_row_xml(row_xml: str, shared_strings: list[str] | None = None) -
             v_el = c_el.find("v")
             raw_val = (v_el.text or "") if v_el is not None else ""
         cleaned = filter_hygiene(raw_val).replace("\t", " ").replace("\n", " ")
-        by_col[col] = cleaned
+        descriptors[col] = (False, cleaned, len(cleaned.encode("utf-8")), cleaned.strip(TRIM_WS) != "")
 
-    non_empty_cols = [col for col, val in by_col.items() if val.strip(TRIM_WS) != ""]
+    non_empty_cols = [col for col, desc in descriptors.items() if desc[3]]
     if not non_empty_cols:
-        return None
+        return None, False, 0
     c_last = max(non_empty_cols)
-    return [by_col.get(col, "") for col in range(1, c_last + 1)]
+
+    # Pre-materialization UTF-8 byte & block budget check BEFORE copying shared strings!
+    prospective_bytes = (c_last - 1) + sum(
+        descriptors[col][2] for col in descriptors if col <= c_last
+    )
+    sep_bytes = 0 if emitted_blocks == 0 else 1
+    if emitted_blocks + 1 > max_blocks:
+        if overflow_policy == "refuse":
+            raise ControlFailure("limit_exceeded: max_blocks")
+        return None, True, 0
+    if emitted_bytes + sep_bytes + prospective_bytes > max_output_bytes:
+        if overflow_policy == "refuse":
+            raise ControlFailure("limit_exceeded: max_output_bytes")
+        return None, True, 0
+
+    copied_shared_bytes = 0
+    cells: list[str] = []
+    for col in range(1, c_last + 1):
+        desc = descriptors.get(col)
+        if desc is None:
+            cells.append("")
+        elif desc[0]:
+            s_val, s_len, _ = shared_table[int(desc[1])]  # type: ignore[index]
+            copied_shared_bytes += s_len
+            cells.append(s_val)
+        else:
+            cells.append(str(desc[1]))
+    return cells, False, copied_shared_bytes
 
 
-def simulate_atomic_admission(
-    candidates: list[tuple[int | None, str]],
+def decode_xlsx_row_xml(row_xml: str, shared_strings: list[str] | None = None) -> list[str] | None:
+    tbl = prepare_shared_strings(shared_strings) if shared_strings is not None else None
+    cells, _, _ = decode_and_admit_xlsx_row_xml(row_xml, shared_table=tbl)
+    return cells
+
+
+def normalize_ooxml_part_target(base_dir: str, target: str) -> str:
+    require("\\" not in target and target != "", f"malformed: invalid_ooxml_part_name ({target!r})")
+    joined = target.lstrip("/") if target.startswith("/") else f"{base_dir.rstrip('/')}/{target}"
+    stack: list[str] = []
+    for seg in joined.split("/"):
+        require(seg != "", f"malformed: invalid_ooxml_part_name empty segment ({target!r})")
+        if seg == ".":
+            continue
+        if seg == "..":
+            require(len(stack) > 0, f"malformed: invalid_ooxml_part_name root escape ({target!r})")
+            stack.pop()
+        else:
+            stack.append(seg)
+    norm = "/".join(stack)
+    base_prefix = base_dir.rstrip("/") + "/"
+    require(norm.startswith(base_prefix), f"malformed: invalid_ooxml_part_name escaped {base_prefix!r} -> {norm!r}")
+    require(1 <= len(norm.encode("utf-8")) <= 512, "malformed: invalid_ooxml_part_name > 512 UTF-8 bytes")
+    return norm
+
+
+def decode_docx_paragraph_xml(p_xml: str) -> str | None:
+    ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    skipped = {f"{ns_w}del", f"{ns_w}moveFrom", f"{ns_w}instrText"}
+    root = ET.fromstring(p_xml)
+    buf: list[str] = []
+
+    def walk(el: ET.Element) -> None:
+        if el.tag in skipped:
+            return
+        if el.tag == f"{ns_w}t":
+            buf.append(el.text or "")
+            return
+        if el.tag == f"{ns_w}tab":
+            buf.append("\t")
+            return
+        if el.tag in (f"{ns_w}br", f"{ns_w}cr"):
+            buf.append("\n")
+            return
+        if el.tag == f"{ns_w}noBreakHyphen":
+            buf.append("-")
+            return
+        if el.tag == f"{ns_w}softHyphen":
+            buf.append("\u00ad")
+            return
+        if el.tag == f"{ns_w}sym":
+            return
+        for ch in el:
+            walk(ch)
+
+    walk(root)
+    cleaned = filter_hygiene("".join(buf)).strip(TRIM_WS)
+    return cleaned if cleaned != "" else None
+
+
+def check_xml_depth_1based(xml_text: str, max_object_depth: int) -> int:
+    depth = 0
+    max_seen = 0
+    parser = ET.XMLPullParser(events=("start", "end"))
+    parser.feed(xml_text)
+    parser.close()
+    for event, _ in parser.read_events():
+        if event == "start":
+            depth += 1
+            require(depth <= max_object_depth, f"limit_exceeded: max_object_depth ({depth} > {max_object_depth})")
+            if depth > max_seen:
+                max_seen = depth
+        elif event == "end":
+            depth -= 1
+    return max_seen
+
+
+def simulate_pdf_pages_and_admission(
+    page_streams: list[list[tuple[str, int, str]]],
     *,
-    paginated: bool,
+    max_pages: int,
+    max_blocks: int,
+    max_output_bytes: int,
+    overflow_policy: str,
+) -> tuple[str, list[dict[str, int]], list[str], int]:
+    """Page-granular PDF execution + leaf-granular admission simulator.
+    Each page is a list of operators: ('text', baseline_y_mpt, scalars), ('image', 0, ''), or ('malformed', 0, '').
+    Returns (doc_text, pages_summary, reasons, pages_executed)."""
+    emitted_leaves: list[str] = []
+    emitted_blocks = 0
+    emitted_bytes = 0
+    pages_summary: list[dict[str, int]] = []
+    reasons: set[str] = set()
+    pages_executed = 0
+
+    for page_idx, ops in enumerate(page_streams, start=1):
+        # Page-cap check happens BEFORE opening/decompressing/executing page_idx
+        if page_idx > max_pages:
+            if overflow_policy == "refuse":
+                raise ControlFailure("limit_exceeded: max_pages")
+            reasons.add("limit_truncated")
+            break
+
+        # Page stream executes to completion before line assembly & output admission!
+        pages_executed += 1
+        glyph_lines: list[tuple[int, int, str]] = []
+        image_count = 0
+        for seq, (op_kind, y_mpt, payload) in enumerate(ops):
+            require(op_kind != "malformed", f"malformed: invalid_pdf_object on page {page_idx}")
+            if op_kind == "image":
+                image_count += 1
+            elif op_kind == "text":
+                cleaned = filter_hygiene(payload).strip(" \t")
+                if cleaned:
+                    glyph_lines.append((y_mpt, seq, cleaned))
+
+        # Full-page line sort by top-down baseline_y_mpt, then creation order
+        glyph_lines.sort(key=lambda g: (g[0], g[1]))
+        candidate_lines = [g[2] for g in glyph_lines]
+
+        if not candidate_lines:
+            if image_count > 0:
+                reasons.add("image_only_pages")
+            pages_summary.append(
+                {"page": page_idx, "line_count": 0, "utf8_bytes": 0, "scalar_count": 0, "image_count": image_count}
+            )
+            continue
+
+        admitted_on_page: list[str] = []
+        truncated_on_page = False
+        for line_text in candidate_lines:
+            l_bytes = len(line_text.encode("utf-8"))
+            sep_bytes = 0 if not emitted_leaves else 1
+            new_container = 1 if not admitted_on_page else 0
+            blocks_needed = new_container + 1
+            bytes_needed = sep_bytes + l_bytes
+            if emitted_blocks + blocks_needed > max_blocks:
+                if overflow_policy == "refuse":
+                    raise ControlFailure("limit_exceeded: max_blocks")
+                reasons.add("limit_truncated")
+                truncated_on_page = True
+                break
+            if emitted_bytes + bytes_needed > max_output_bytes:
+                if overflow_policy == "refuse":
+                    raise ControlFailure("limit_exceeded: max_output_bytes")
+                reasons.add("limit_truncated")
+                truncated_on_page = True
+                break
+            admitted_on_page.append(line_text)
+            emitted_leaves.append(line_text)
+            emitted_blocks += blocks_needed
+            emitted_bytes += bytes_needed
+
+        pages_summary.append(
+            {
+                "page": page_idx,
+                "line_count": len(admitted_on_page),
+                "utf8_bytes": sum(len(s.encode("utf-8")) for s in admitted_on_page),
+                "scalar_count": sum(len(s) for s in admitted_on_page),
+                "image_count": image_count,
+            }
+        )
+        if truncated_on_page:
+            # Stop immediately after page_idx cutoff: subsequent pages k+1..N_total are never executed!
+            break
+
+    return "\n".join(emitted_leaves), pages_summary, sorted(reasons), pages_executed
+
+
+def simulate_streaming_nonpaginated_admission(
+    leaf_events: list[str],
+    *,
     max_blocks: int,
     max_output_bytes: int,
     overflow_policy: str,
 ) -> tuple[str, int, list[str], int]:
-    """Candidates: list of (page_1based_or_None, leaf_text_or_BOOM_sentinel). Returns (text, block_count, reasons, inspected_count)."""
+    """Streaming non-paginated leaf admission (xml/docx/xlsx): stops token/part parsing immediately at rejected leaf."""
     emitted_leaves: list[str] = []
-    emitted_containers: set[int] = set()
-    emitted_blocks = 0
     emitted_bytes = 0
     reasons: list[str] = []
     inspected = 0
-    for page_num, leaf_text in candidates:
+    for event in leaf_events:
         inspected += 1
-        require(leaf_text != "__MALFORMED_SUFFIX__", "executed uninspected suffix past truncate_partial stop")
-        l_bytes = len(leaf_text.encode("utf-8"))
+        require(event != "__MALFORMED_TRAILING_XML__", "malformed: invalid_xml")
+        l_bytes = len(event.encode("utf-8"))
         sep_bytes = 0 if not emitted_leaves else 1
-        new_container = 1 if (paginated and page_num is not None and page_num not in emitted_containers) else 0
-        blocks_needed = new_container + 1
-        bytes_needed = sep_bytes + l_bytes
-        if emitted_blocks + blocks_needed > max_blocks:
+        if len(emitted_leaves) + 1 > max_blocks:
             if overflow_policy == "refuse":
                 raise ControlFailure("limit_exceeded: max_blocks")
             reasons.append("limit_truncated")
             break
-        if emitted_bytes + bytes_needed > max_output_bytes:
+        if emitted_bytes + sep_bytes + l_bytes > max_output_bytes:
             if overflow_policy == "refuse":
                 raise ControlFailure("limit_exceeded: max_output_bytes")
             reasons.append("limit_truncated")
             break
-        if new_container == 1 and page_num is not None:
-            emitted_containers.add(page_num)
-        emitted_leaves.append(leaf_text)
-        emitted_blocks += blocks_needed
-        emitted_bytes += bytes_needed
-    return "\n".join(emitted_leaves), emitted_blocks, sorted(set(reasons)), inspected
+        emitted_leaves.append(event)
+        emitted_bytes += sep_bytes + l_bytes
+    return "\n".join(emitted_leaves), len(emitted_leaves), sorted(set(reasons)), inspected
 
 
 def verify_fixed_point_geometry_vectors() -> None:
@@ -465,7 +771,7 @@ def verify_fixed_point_geometry_vectors() -> None:
     require(glyph_adv == (12_006_000, 6_003_000), f"Type3 rotated glyph advance mismatch: {glyph_adv}")
     require(tj_adv == (-6_000_000, 0), f"Type3 TJ text-space adjustment must be (-6pt, 0pt), got {tj_adv}")
 
-    # 5. /UserUnit scaling vector (612 x 792 with /UserUnit 2 -> 1224pt x 1584pt = 1224000 x 1584000 mpt)
+    # 5. /UserUnit scaling vector (612 x 792 with /UserUnit 2 -> 1224pt x 1584pt; max 75000.0 = 75_000_000_000)
     scaled_box, ctm_u2 = apply_user_unit((0, 0, 612_000_000, 792_000_000), 2_000_000)
     ux_u2, uy_u2 = transform_pt(72_000_000, 720_000_000, ctm_u2)
     px_u2, py_u2, w_u2, h_u2 = map_user_to_page_upt(ux_u2, uy_u2, scaled_box, 0)
@@ -474,9 +780,11 @@ def verify_fixed_point_geometry_vectors() -> None:
         == (144_000, 144_000, 1_224_000, 1_584_000),
         "non-default /UserUnit=2 scaling vector failed",
     )
+    max_box, _ = apply_user_unit((0, 0, 1_000_000, 1_000_000), 75_000_000_000)
+    require(max_box[2] == 75_000_000_000, "/UserUnit=75000.0 exact upper boundary must pass")
     assert_semantic_failure(lambda: apply_user_unit((0, 0, 612_000_000, 792_000_000), 0), "/UserUnit 0 rejected")
     assert_semantic_failure(
-        lambda: apply_user_unit((0, 0, 612_000_000, 792_000_000), 75_000_001), "/UserUnit > 75000 rejected"
+        lambda: apply_user_unit((0, 0, 612_000_000, 792_000_000), 75_000_000_001), "/UserUnit > 75000.0 rejected"
     )
 
     # 6. Clockwise /Rotate 0/90/180/270 handedness & non-zero CropBox origin vectors
@@ -524,7 +832,7 @@ def verify_fixed_point_geometry_vectors() -> None:
     for bad_hdr in (b"%PDF-0.0\n", b"%PDF-3.0\n", b"%PDF-9.9\n", b"   %PDF-1.7\n", b"%PDF-1."):
         assert_semantic_failure(lambda h=bad_hdr: check_pdf_header(h), f"disallowed PDF header {bad_hdr!r}")
 
-    # 8. Universal <= 32 scalar-per-glyph expansion bound across CMaps and simple-font glyph names
+    # 8. Universal <= 32 scalar-per-glyph expansion bound + compact non-expanded CMap and CID /W interval tables
     check_glyph_expansion_bound("a" * 32, component_count=32, is_cmap=False)
     assert_semantic_failure(
         lambda: check_glyph_expansion_bound("a" * 33, component_count=1, is_cmap=True),
@@ -534,8 +842,39 @@ def verify_fixed_point_geometry_vectors() -> None:
         lambda: check_glyph_expansion_bound("a" * 33, component_count=33, is_cmap=False),
         "simple-font glyph name > 32 components/scalars rejected",
     )
+    cmap_tbl = CompactCMapTable()
+    cmap_tbl.add_bfrange_string("00000000", "7FFFFFFF", "\u0000")
+    require(len(cmap_tbl.by_len[4]) == 1, "bfrange must store 1 compact interval without per-code expansion")
+    require(cmap_tbl.lookup(4, 0x0041) == "A", "compact bfrange lookup failed")
+    cmap_tbl.add_bfrange_string("00000041", "00000041", "Z")
+    require(cmap_tbl.lookup(4, 0x0041) == "Z" and cmap_tbl.lookup(4, 0x0042) == "B", "bfrange overlap precedence failed")
+    assert_semantic_failure(
+        lambda: cmap_tbl.lookup(4, 0xD800),
+        "bfrange landing on UTF-16 surrogate scalar rejected at lookup",
+    )
+    assert_semantic_failure(
+        lambda: cmap_tbl.add_bfrange_string("0050", "0040", "A"),
+        "inverted bfrange srcLo > srcHi rejected",
+    )
+    assert_semantic_failure(
+        lambda: cmap_tbl.add_bfrange_string("0000000000", "0000000001", "A"),
+        ">4-byte CMap hex code rejected",
+    )
+    cid_w_tbl = CompactCIDWidthTable()
+    cid_w_tbl.add_range(0, 65_535, 600 * SCALE)
+    require(len(cid_w_tbl.intervals) == 1 and cid_w_tbl.lookup(12_345) == 600 * SCALE, "compact CID /W lookup failed")
+    cid_w_tbl.add_range(100, 100, 800 * SCALE)
+    require(cid_w_tbl.lookup(100) == 800 * SCALE and cid_w_tbl.lookup(200) == 600 * SCALE, "CID /W overlap split failed")
+    assert_semantic_failure(
+        lambda: cid_w_tbl.add_range(500, 400, 600 * SCALE),
+        "inverted CID /W range rejected",
+    )
+    assert_semantic_failure(
+        lambda: cid_w_tbl.add_range(0, 65_536, 600 * SCALE),
+        "CID /W range > 65535 rejected",
+    )
 
-    # 9. Zero-width combining mark + explicit space midpoint sweep ("e" + U+0301 + " " + "n" -> "e\u0301 n")
+    # 9. Zero-width combining mark + overlapping wide-glyph box space-midpoint binary search
     assembled = assemble_line_with_space_midpoints(
         items=[
             (90_000, 96_000, 12_000, 0, "e"),
@@ -545,8 +884,17 @@ def verify_fixed_point_geometry_vectors() -> None:
         space_boxes=[(96_000, 102_000)],
     )
     require(assembled == "e\u0301 n", f"combining mark + explicit space assembly mismatch: {assembled!r}")
+    overlap_assembled = assemble_line_with_space_midpoints(
+        items=[
+            (0, 10_000, 12_000, 0, "A"),
+            (1_000, 2_000, 12_000, 1, "B"),
+            (3_000, 4_000, 12_000, 2, "C"),
+        ],
+        space_boxes=[(2_000, 3_000)],
+    )
+    require(overlap_assembled == "AB C", f"overlapping wide glyph box dropped valid space: {overlap_assembled!r}")
 
-    # 10. XLSX rich inline string (<is><r><t>) + duplicate/non-increasing column coordinate refusals
+    # 10. OOXML: XLSX rich inline, space padding, implicit >16384 overflow, pre-materialization sharedStrings bound, DOCX moveFrom & depth origin
     rich_row = decode_xlsx_row_xml(
         '<row r="4">'
         '<c r="A4" t="inlineStr"><is><r><t>Note </t></r><rPh><t>skip</t></rPh><r><t>riche</t></r></is></c>'
@@ -555,6 +903,8 @@ def verify_fixed_point_geometry_vectors() -> None:
         "</row>"
     )
     require(rich_row == ["Note riche", "TRUE"], f"XLSX rich inline string decode mismatch: {rich_row}")
+    padded_row = decode_xlsx_row_xml('<row r="1"><c r="B1" t="inlineStr"><is><t> padded </t></is></c></row>')
+    require(padded_row == ["", " padded "], f"XLSX cell padding must be preserved verbatim: {padded_row}")
     assert_semantic_failure(
         lambda: decode_xlsx_row_xml('<row r="1"><c r="B1"><v>1</v></c><c r="B1"><v>2</v></c></row>'),
         "XLSX duplicate cell coordinate B1 rejected",
@@ -565,37 +915,116 @@ def verify_fixed_point_geometry_vectors() -> None:
     )
     assert_semantic_failure(
         lambda: decode_xlsx_row_xml('<row r="1"><c r="XFE1"><v>1</v></c></row>'),
-        "XLSX column XFE (16385 > 16384) rejected",
+        "XLSX explicit column XFE (16385 > 16384) rejected",
+    )
+    assert_semantic_failure(
+        lambda: decode_xlsx_row_xml('<row r="1"><c r="XFD1"><v>1</v></c><c><v>2</v></c></row>'),
+        "XLSX implicit column prev_col+1 after XFD (16385 > 16384) rejected",
+    )
+    # Pre-materialization shared-string amplification check (1000 cells x 100KB shared string rejected with 0 copies)
+    big_shared = prepare_shared_strings(["X" * 100_000])
+    amplified_row_xml = "<row r=\"1\">" + "".join('<c t="s"><v>0</v></c>' for _ in range(1000)) + "</row>"
+    assert_semantic_failure(
+        lambda: decode_and_admit_xlsx_row_xml(
+            amplified_row_xml, shared_table=big_shared, max_output_bytes=1024, overflow_policy="refuse"
+        ),
+        "XLSX shared-string row amplification refused before materialization",
+    )
+    trunc_cells, trunc_flag, copied_bytes = decode_and_admit_xlsx_row_xml(
+        amplified_row_xml, shared_table=big_shared, max_output_bytes=1024, overflow_policy="truncate_partial"
+    )
+    require(
+        trunc_cells is None and trunc_flag and copied_bytes == 0,
+        "XLSX shared-string row amplification under truncate_partial must copy 0 shared bytes",
+    )
+    # DOCX lowercase w:moveFrom exclusion + w:moveTo inclusion + OPC part normalization + 1-based XML depth origin
+    docx_p = decode_docx_paragraph_xml(
+        '<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        "<w:moveFromRangeStart/><w:moveFrom><w:r><w:t>old text </w:t></w:r></w:moveFrom><w:moveFromRangeEnd/>"
+        "<w:moveTo><w:r><w:t>moved</w:t></w:r></w:moveTo>"
+        "<w:del><w:r><w:t>deleted</w:t></w:r></w:del>"
+        "<w:r><w:instrText>HYPERLINK</w:instrText></w:r>"
+        "<w:r><w:noBreakHyphen/><w:t>here</w:t></w:r>"
+        "</w:p>"
+    )
+    require(docx_p == "moved-here", f"DOCX w:moveFrom exclusion mismatch: {docx_p!r}")
+    require(
+        normalize_ooxml_part_target("xl", "worksheets/../worksheets/./sheet1.xml") == "xl/worksheets/sheet1.xml",
+        "OOXML relative part normalization failed",
+    )
+    require(
+        normalize_ooxml_part_target("ppt", "/ppt/slides/slide2.xml") == "ppt/slides/slide2.xml",
+        "OOXML root-anchored part normalization failed",
+    )
+    assert_semantic_failure(
+        lambda: normalize_ooxml_part_target("ppt", "../docProps/core.xml"),
+        "OOXML slide Target escaping ppt/ rejected",
+    )
+    assert_semantic_failure(
+        lambda: normalize_ooxml_part_target("xl", "worksheets\\sheet1.xml"),
+        "OOXML Target containing backslash rejected",
+    )
+    xml_64 = "".join(f"<e{i}>" for i in range(64)) + "ok" + "".join(f"</e{i}>" for i in reversed(range(64)))
+    xml_65 = "".join(f"<e{i}>" for i in range(65)) + "deep" + "".join(f"</e{i}>" for i in reversed(range(65)))
+    require(check_xml_depth_1based(xml_64, 64) == 64, "64 nested XML elements (root=1) must pass max_object_depth=64")
+    assert_semantic_failure(
+        lambda: check_xml_depth_1based(xml_65, 64),
+        "65 nested XML elements (root=1) must refuse max_object_depth=64",
     )
 
-    # 11. Whole-leaf atomic admission, separator accounting, container +2 reservation, and immediate stop
-    txt_abc, blks_abc, rsn_abc, insp_abc = simulate_atomic_admission(
-        [(1, "ABC"), (1, "__MALFORMED_SUFFIX__")],
-        paginated=True,
+    # 11. Operator-level PDF page execution vs leaf admission boundary & streaming XML stop boundary
+    # Discriminator A: oversized line on Page 1 followed by malformed operator ON SAME Page 1 -> refuses!
+    assert_semantic_failure(
+        lambda: simulate_pdf_pages_and_admission(
+            [[("text", 100_000, "Oversized line"), ("malformed", 0, "")]],
+            max_pages=10,
+            max_blocks=10,
+            max_output_bytes=5,
+            overflow_policy="truncate_partial",
+        ),
+        "intra-page malformed PDF operator takes precedence over same-page output truncation",
+    )
+    # Discriminator B: out-of-order operators on Page 1 ("Bottom" painted before "Top", plus image) under cap=4,
+    # followed by malformed stream on Page 2 -> Page 1 executes completely, sorts "Top" first, admits "Top",
+    # rejects "Bottom" whole, and NEVER executes Page 2!
+    pdf_txt, pdf_pages, pdf_reasons, pdf_exec = simulate_pdf_pages_and_admission(
+        [
+            [("text", 200_000, "Bottom"), ("image", 0, ""), ("text", 100_000, "Top")],
+            [("malformed", 0, "")],
+        ],
+        max_pages=10,
         max_blocks=10,
-        max_output_bytes=2,
+        max_output_bytes=4,
         overflow_policy="truncate_partial",
     )
     require(
-        (txt_abc, blks_abc, rsn_abc, insp_abc) == ("", 0, ["limit_truncated"], 1),
-        "whole-leaf rejection and immediate-stop boundary failed",
+        (pdf_txt, len(pdf_pages), pdf_pages[0]["line_count"], pdf_pages[0]["image_count"], pdf_reasons, pdf_exec)
+        == ("Top", 1, 1, 1, ["limit_truncated"], 1),
+        "page-granular PDF execution + line-granular admission boundary failed",
     )
-    txt_sep, blks_sep, rsn_sep, _ = simulate_atomic_admission(
-        [(None, "AB"), (None, "CD")],
-        paginated=False,
+    # Discriminator C: paginated +2 container reservation when max_blocks=1 rejects first line whole and skips Page 2
+    pdf_txt2, pdf_pages2, pdf_reasons2, pdf_exec2 = simulate_pdf_pages_and_admission(
+        [[("text", 100_000, "A")], [("malformed", 0, "")]],
+        max_pages=10,
+        max_blocks=1,
+        max_output_bytes=100,
+        overflow_policy="truncate_partial",
+    )
+    require(
+        (pdf_txt2, pdf_pages2[0]["line_count"], pdf_reasons2, pdf_exec2) == ("", 0, ["limit_truncated"], 1),
+        "paginated +2 container reservation boundary failed",
+    )
+    # Discriminator D: streaming non-paginated leaf admission stops before trailing malformed XML token
+    st_txt, st_blks, st_rsn, st_insp = simulate_streaming_nonpaginated_admission(
+        ["AB", "CD", "__MALFORMED_TRAILING_XML__"],
         max_blocks=10,
         max_output_bytes=4,  # "AB" (2) + "\n" (1) + "CD" (2) = 5 > 4
         overflow_policy="truncate_partial",
     )
-    require((txt_sep, blks_sep, rsn_sep) == ("AB", 1, ["limit_truncated"]), "separator byte accounting failed")
-    txt_cnt, blks_cnt, rsn_cnt, _ = simulate_atomic_admission(
-        [(1, "A")],
-        paginated=True,
-        max_blocks=1,  # p1 + b0 requires +2 blocks
-        max_output_bytes=100,
-        overflow_policy="truncate_partial",
+    require(
+        (st_txt, st_blks, st_rsn, st_insp) == ("AB", 1, ["limit_truncated"], 2),
+        "streaming non-paginated separator accounting and immediate stop failed",
     )
-    require((txt_cnt, blks_cnt, rsn_cnt) == ("", 0, ["limit_truncated"]), "paginated +2 container reservation failed")
 
 
 def check_bbox(bbox: list[int], label: str) -> None:
@@ -988,27 +1417,108 @@ def check_ok_bundle_semantics(
         check_document_invariants(doc, fmt_kind, f"{stem}.document.json", cutoff_cause=resolved_cause)
 
 
+UNINSPECTED_REQUIRED_CODES = frozenset(
+    {
+        "max_input_bytes",
+        "unknown_format",
+        "format_disabled",
+        "format_not_implemented_in_tree",
+        "invalid_pdf_header",
+        "invalid_utf8",
+        "max_recovery_scan_bytes",
+        "invalid_pdf_xref",
+    }
+)
+ENCRYPTED_REQUIRED_CODES = frozenset(
+    {
+        "password_required",
+        "unsupported_encryption_revision",
+        "encrypted_archive",
+        "unsupported_security_handler",
+    }
+)
+UNENCRYPTED_REQUIRED_CODES = frozenset(
+    {
+        "max_archive_entries",
+        "missing_required_part",
+        "invalid_ooxml_part_name",
+        "invalid_xml",
+    }
+)
+POST_SECURITY_GATE_CODES = frozenset(
+    {
+        "max_pages",
+        "max_blocks",
+        "max_output_bytes",
+        "max_xobject_depth",
+        "max_content_operators",
+        "max_positioned_glyphs",
+        "unsupported_pdf_writing_mode",
+        "invalid_cmap",
+        "coordinate_overflow",
+    }
+)
+
+
 def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: dict[str, object]) -> None:
     budgets: dict[str, int] = lim_obj["budgets"]  # type: ignore[assignment]
     refusal: dict[str, object] = rec["refusal"]  # type: ignore[assignment]
+    kind = str(refusal["kind"])
+    code = str(refusal["code"])
     input_bytes = int(rec["input_bytes"])  # type: ignore[arg-type]
-    if refusal["kind"] == "limit_exceeded":
-        code = str(refusal["code"])
+
+    # Mandatory Phase-1 input-envelope precedence across EVERY refusal kind!
+    if kind == "limit_exceeded" and code == "max_input_bytes":
+        require(
+            input_bytes > budgets["max_input_bytes"],
+            f"{stem}: max_input_bytes refusal requires input_bytes ({input_bytes}) > budget ({budgets['max_input_bytes']})",
+        )
+    else:
+        require(
+            input_bytes <= budgets["max_input_bytes"],
+            f"{stem}: refusal ({kind}:{code}) violates Phase-1 max_input_bytes precedence ({input_bytes} > {budgets['max_input_bytes']})",
+        )
+
+    # Mandatory refusal-phase to security_posture coupling
+    posture: dict[str, object] = rec["security_posture"]  # type: ignore[assignment]
+    state = str(posture["state"])
+    fmt: dict[str, object] = rec["format"]  # type: ignore[assignment]
+    fmt_family = str(fmt["family"])
+
+    if fmt_family in ("text", "unknown"):
+        require(state in ("uninspected", "unencrypted"), f"{stem}: {fmt_family} receipt cannot have state={state!r}")
+    if fmt_family == "ooxml" and state == "encrypted":
+        require(code == "encrypted_archive", f"{stem}: encrypted ooxml refusal must be encrypted_archive, got {code!r}")
+
+    if code in UNINSPECTED_REQUIRED_CODES:
+        require(state == "uninspected", f"{stem}: refusal {code!r} requires security_posture.state='uninspected', got {state!r}")
+    elif kind == "encrypted" or code in ENCRYPTED_REQUIRED_CODES:
+        require(state == "encrypted", f"{stem}: refusal {code!r} requires security_posture.state='encrypted', got {state!r}")
+    elif code in UNENCRYPTED_REQUIRED_CODES:
+        require(state == "unencrypted", f"{stem}: refusal {code!r} requires security_posture.state='unencrypted', got {state!r}")
+    elif code in POST_SECURITY_GATE_CODES:
+        require(
+            state in ("unencrypted", "encrypted"),
+            f"{stem}: post-gate refusal {code!r} forbids security_posture.state='uninspected'",
+        )
+        if state == "encrypted":
+            require(
+                fmt_family == "pdf"
+                and posture.get("handler") == "standard"
+                and posture.get("revision") in (2, 3, 4, 5, 6)
+                and posture.get("empty_user_password") is True
+                and is_exact_int(posture.get("permissions_mask")),
+                f"{stem}: encrypted Phase-5 refusal requires PDF Standard R2-R6 with empty_user_password=true",
+            )
+    elif code == "invalid_zip":
+        require(state in ("uninspected", "unencrypted"), f"{stem}: invalid_zip forbids state='encrypted'")
+
+    if kind == "limit_exceeded":
         expected_budget = budgets[code]
         require(
             refusal["budget"] == expected_budget,
             f"{stem}: refusal.budget {refusal['budget']} != limits.budgets[{code}] ({expected_budget})",
         )
-        if code == "max_input_bytes":
-            require(
-                input_bytes > expected_budget,
-                f"{stem}: max_input_bytes refusal requires input_bytes ({input_bytes}) > budget ({expected_budget})",
-            )
-        else:
-            require(
-                input_bytes <= budgets["max_input_bytes"],
-                f"{stem}: post-Phase-1 refusal has input_bytes ({input_bytes}) > max_input_bytes ({budgets['max_input_bytes']})",
-            )
         if code in ("max_pages", "max_blocks", "max_output_bytes"):
             require(
                 lim_obj["output_overflow"] == "refuse",
@@ -1415,7 +1925,57 @@ def main() -> None:
         "limit_truncated outcome=ok when effective output_overflow='refuse'",
     )
 
-    # N13: Receipt format coupling & encrypted/uninspected security_posture rules
+    # N13: Receipt format coupling, Phase-1 refusal precedence across all refusal kinds, & refusal-phase security_posture coupling
+    ex4_rec = read_json(EXAMPLES / "ex4-early-input-refusal.receipt.json")
+    ex4_lim = read_json(EXAMPLES / "ex4-early-input-refusal.limits.json")
+    for over_input_refusal, posture in (
+        ({"kind": "unsupported", "code": "unknown_format"}, {"state": "uninspected"}),
+        ({"kind": "malformed", "code": "invalid_pdf_header"}, {"state": "uninspected"}),
+        ({"kind": "encrypted", "code": "password_required"}, {"state": "encrypted", "handler": "standard"}),
+    ):
+        bad_ex4 = copy.deepcopy(ex4_rec)
+        bad_ex4["refusal"] = over_input_refusal
+        bad_ex4["security_posture"] = posture
+        assert_semantic_failure(
+            lambda r=bad_ex4: check_refused_bundle_semantics("ex4-phase1-precedence", r, ex4_lim),
+            f"refusal {over_input_refusal['kind']}/{over_input_refusal['code']} must not bypass Phase-1 max_input_bytes",
+        )
+
+    # Phase 1 / Phase 2 / Phase 3 refusals claiming unencrypted or encrypted posture must fail BOTH schema and semantic checks
+    for early_refusal in (
+        {"kind": "limit_exceeded", "code": "max_input_bytes", "budget": 1024},
+        {"kind": "unsupported", "code": "unknown_format"},
+        {"kind": "malformed", "code": "invalid_pdf_header"},
+    ):
+        for bad_posture in (
+            {"state": "unencrypted"},
+            {"state": "encrypted", "handler": "standard"},
+        ):
+            bad_early = copy.deepcopy(ex4_rec)
+            bad_early["input_bytes"] = 2048 if early_refusal["code"] == "max_input_bytes" else 512
+            bad_early["refusal"] = early_refusal
+            bad_early["security_posture"] = bad_posture
+            assert_invalid_schema_obj(
+                receipt_schema,
+                bad_early,
+                f"early refusal {early_refusal['code']} claiming posture {bad_posture['state']}",
+            )
+            assert_semantic_failure(
+                lambda r=bad_early: check_refused_bundle_semantics("early-posture-mismatch", r, ex4_lim),
+                f"semantic check for {early_refusal['code']} claiming posture {bad_posture['state']}",
+            )
+
+    # Post-security-gate refusal claiming uninspected posture must fail BOTH schema and semantic checks
+    ex3a_rec = read_json(EXAMPLES / "ex3a-cap50-refuse.receipt.json")
+    ex3a_lim = read_json(EXAMPLES / "ex3a-cap50-refuse.limits.json")
+    bad_p5_uninspected = copy.deepcopy(ex3a_rec)
+    bad_p5_uninspected["security_posture"] = {"state": "uninspected"}
+    assert_invalid_schema_obj(receipt_schema, bad_p5_uninspected, "max_output_bytes refusal claiming uninspected")
+    assert_semantic_failure(
+        lambda: check_refused_bundle_semantics("ex3a-uninspected", bad_p5_uninspected, ex3a_lim),
+        "semantic check for max_output_bytes refusal claiming uninspected",
+    )
+
     bad = copy.deepcopy(ex1_rec)
     bad["format"] = {"family": "text", "kind": "pdf"}
     assert_invalid_schema_obj(receipt_schema, bad, "format family=text with kind=pdf")
