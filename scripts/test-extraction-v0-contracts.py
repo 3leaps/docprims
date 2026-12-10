@@ -1262,8 +1262,19 @@ def check_document_invariants(
     paginated = expected_format_kind in ("pdf", "pptx")
     if paginated:
         require("pages" in doc, f"{label}: paginated format requires pages[]")
+        if expected_format_kind == "pptx":
+            allowed_reasons = {"image_only_pages", "limit_truncated"}
+        else:
+            allowed_reasons = {"image_only_pages", "limit_truncated", "uncertain_reading_order", "undecodable_glyphs"}
     else:
         require("pages" not in doc, f"{label}: non-paginated format must omit pages[]")
+        allowed_reasons = {"limit_truncated"}
+
+    illegal_reasons = set(reasons) - allowed_reasons
+    require(
+        not illegal_reasons,
+        f"{label}: quality.reasons {sorted(illegal_reasons)} forbidden for format {expected_format_kind!r}",
+    )
 
     text_str: str = doc["text"]  # type: ignore[assignment]
     text_bytes = text_str.encode("utf-8")
@@ -1424,7 +1435,27 @@ def check_document_invariants(
     cursor = 0
     for idx, leaf in enumerate(leaves):
         require(str(leaf["id"]) == f"b{idx}", f"{label}: non-monotonic leaf id {leaf['id']}")
-        leaf_bytes = str(leaf["text"]).encode("utf-8")
+        leaf_text = str(leaf["text"])
+        leaf_kind = str(leaf["kind"])
+        check_allowed_scalars(leaf_text, f"{label}:{leaf['id']}")
+        if leaf_kind == "pdf:line":
+            require(
+                leaf_text != "" and leaf_text == leaf_text.strip(" \t"),
+                f"{label}:{leaf['id']}: pdf:line text is empty or has untrimmed space/tab padding: {leaf_text!r}",
+            )
+        elif leaf_kind == "xlsx:row":
+            require(leaf_text.strip(TRIM_WS) != "", f"{label}:{leaf['id']}: xlsx:row text is whitespace-only")
+        elif leaf_kind in ("markdown:code", "html:code"):
+            require(
+                leaf_text.strip(TRIM_WS) != "" and not leaf_text.startswith("\n") and not leaf_text.endswith("\n"),
+                f"{label}:{leaf['id']}: {leaf_kind} text is whitespace-only or has leading/trailing LF",
+            )
+        else:
+            require(
+                leaf_text != "" and leaf_text == leaf_text.strip(TRIM_WS),
+                f"{label}:{leaf['id']}: {leaf_kind} text is empty or has untrimmed whitespace: {leaf_text!r}",
+            )
+        leaf_bytes = leaf_text.encode("utf-8")
         rng: dict[str, int] = leaf["doc_text_range"]  # type: ignore[assignment]
         expected_start = 0 if idx == 0 else cursor + 1
         expected_end = expected_start + len(leaf_bytes)
@@ -1475,6 +1506,12 @@ def check_document_invariants(
         completed_image_only = False
         has_unmapped = False
         for idx, p in enumerate(pages_list, start=1):
+            if expected_format_kind == "pptx":
+                require(p["rotation_deg"] == 0, f"{label}: pptx slide {idx} must have rotation_deg=0, got {p['rotation_deg']}")
+                require(
+                    p["unmapped_glyph_count"] == 0,
+                    f"{label}: pptx slide {idx} must have unmapped_glyph_count=0, got {p['unmapped_glyph_count']}",
+                )
             if p["unmapped_glyph_count"] > 0:
                 has_unmapped = True
             cid = f"p{idx}"
@@ -2223,6 +2260,217 @@ def main() -> None:
     assert_semantic_failure(
         lambda: check_document_invariants(bad_xml_loc, "xml", "xml-nonmonotonic-index"),
         "xml:locator.index=42 on b0",
+    )
+
+    # Required leaf-trimming controls (XML, DOCX, PPTX, PDF reject '   ' and ' padded '; XLSX preserves cell padding)
+    valid_xlsx_padded = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": "\t padded ",
+        "blocks": [
+            {
+                "id": "b0",
+                "kind": "xlsx:row",
+                "text": "\t padded ",
+                "cells": ["", " padded "],
+                "doc_text_range": {"start_byte": 0, "end_byte": 9},
+                "loc": {"kind": "xlsx:locator", "part": "xl/worksheets/sheet1.xml", "sheet_index": 0, "sheet_name": "S1", "row_1based": 1},
+            }
+        ],
+    }
+    check_document_invariants(valid_xlsx_padded, "xlsx", "valid-xlsx-cell-padding")
+
+    for untrimmed_txt in ("   ", " padded "):
+        u_len = len(untrimmed_txt.encode("utf-8"))
+        bad_xml_trim = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "complete", "reasons": []},
+            "text": untrimmed_txt,
+            "blocks": [
+                {
+                    "id": "b0",
+                    "kind": "xml:text",
+                    "text": untrimmed_txt,
+                    "doc_text_range": {"start_byte": 0, "end_byte": u_len},
+                    "loc": {"kind": "xml:locator", "index": 0},
+                }
+            ],
+        }
+        assert_semantic_failure(
+            lambda d=bad_xml_trim: check_document_invariants(d, "xml", "xml-untrimmed"),
+            f"xml:text untrimmed leaf {untrimmed_txt!r}",
+        )
+        bad_docx_trim = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "complete", "reasons": []},
+            "text": untrimmed_txt,
+            "blocks": [
+                {
+                    "id": "b0",
+                    "kind": "docx:paragraph",
+                    "text": untrimmed_txt,
+                    "doc_text_range": {"start_byte": 0, "end_byte": u_len},
+                    "loc": {"kind": "docx:locator", "part": "word/document.xml", "paragraph_index": 0},
+                }
+            ],
+        }
+        assert_semantic_failure(
+            lambda d=bad_docx_trim: check_document_invariants(d, "docx", "docx-untrimmed"),
+            f"docx:paragraph untrimmed leaf {untrimmed_txt!r}",
+        )
+        bad_pptx_trim = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "complete", "reasons": []},
+            "text": untrimmed_txt,
+            "pages": [
+                {
+                    "page": 1,
+                    "width_mpt": 960000,
+                    "height_mpt": 540000,
+                    "rotation_deg": 0,
+                    "line_count": 1,
+                    "utf8_bytes": u_len,
+                    "scalar_count": len(untrimmed_txt),
+                    "image_count": 0,
+                    "unmapped_glyph_count": 0,
+                }
+            ],
+            "blocks": [
+                {
+                    "id": "p1",
+                    "kind": "pptx:slide",
+                    "doc_text_range": {"start_byte": 0, "end_byte": u_len},
+                    "children": ["b0"],
+                    "loc": {"kind": "pptx:locator", "part": "ppt/slides/slide1.xml", "slide": 1},
+                },
+                {
+                    "id": "b0",
+                    "kind": "pptx:paragraph",
+                    "parent": "p1",
+                    "text": untrimmed_txt,
+                    "doc_text_range": {"start_byte": 0, "end_byte": u_len},
+                    "loc": {"kind": "pptx:locator", "part": "ppt/slides/slide1.xml", "slide": 1, "paragraph_index": 0},
+                },
+            ],
+        }
+        assert_semantic_failure(
+            lambda d=bad_pptx_trim: check_document_invariants(d, "pptx", "pptx-untrimmed"),
+            f"pptx:paragraph untrimmed leaf {untrimmed_txt!r}",
+        )
+        bad_pdf_trim = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "complete", "reasons": []},
+            "text": untrimmed_txt,
+            "pages": [
+                {
+                    "page": 1,
+                    "width_mpt": 612000,
+                    "height_mpt": 792000,
+                    "rotation_deg": 0,
+                    "line_count": 1,
+                    "utf8_bytes": u_len,
+                    "scalar_count": len(untrimmed_txt),
+                    "image_count": 0,
+                    "unmapped_glyph_count": 0,
+                }
+            ],
+            "blocks": [
+                {
+                    "id": "p1",
+                    "kind": "pdf:page",
+                    "doc_text_range": {"start_byte": 0, "end_byte": u_len},
+                    "children": ["b0"],
+                    "loc": {"kind": "pdf:locator", "page": 1, "bbox_mpt": [72000, 72000, 144000, 84000]},
+                },
+                {
+                    "id": "b0",
+                    "kind": "pdf:line",
+                    "parent": "p1",
+                    "text": untrimmed_txt,
+                    "doc_text_range": {"start_byte": 0, "end_byte": u_len},
+                    "loc": {"kind": "pdf:locator", "page": 1, "bbox_mpt": [72000, 72000, 144000, 84000]},
+                },
+            ],
+        }
+        assert_semantic_failure(
+            lambda d=bad_pdf_trim: check_document_invariants(d, "pdf", "pdf-untrimmed"),
+            f"pdf:line untrimmed leaf {untrimmed_txt!r}",
+        )
+
+    # Format-specific quality.reasons & PPTX zero-rotation/zero-unmapped invariants
+    nonpag_sample_blocks: dict[str, list[dict[str, object]]] = {
+        "xml": [{"id": "b0", "kind": "xml:text", "text": "Hi", "doc_text_range": {"start_byte": 0, "end_byte": 2}, "loc": {"kind": "xml:locator", "index": 0}}],
+        "docx": [{"id": "b0", "kind": "docx:paragraph", "text": "Hi", "doc_text_range": {"start_byte": 0, "end_byte": 2}, "loc": {"kind": "docx:locator", "part": "word/document.xml", "paragraph_index": 0}}],
+        "xlsx": [{"id": "b0", "kind": "xlsx:row", "text": "Hi", "cells": ["Hi"], "doc_text_range": {"start_byte": 0, "end_byte": 2}, "loc": {"kind": "xlsx:locator", "part": "xl/worksheets/sheet1.xml", "sheet_index": 0, "sheet_name": "S1", "row_1based": 1}}],
+        "markdown": [{"id": "b0", "kind": "markdown:paragraph", "text": "Hi", "doc_text_range": {"start_byte": 0, "end_byte": 2}, "loc": {"kind": "text:locator", "start_line": 1}}],
+        "html": [{"id": "b0", "kind": "html:paragraph", "text": "Hi", "doc_text_range": {"start_byte": 0, "end_byte": 2}, "loc": {"kind": "text:locator", "start_line": 1}}],
+    }
+    for np_fmt, np_blks in nonpag_sample_blocks.items():
+        for illegal_rsn in ("image_only_pages", "undecodable_glyphs", "uncertain_reading_order"):
+            bad_np_doc = {
+                "capabilities": ["contract: docprims-extraction/v0"],
+                "quality": {"status": "partial", "reasons": [illegal_rsn]},
+                "text": "Hi",
+                "blocks": copy.deepcopy(np_blks),
+            }
+            assert_semantic_failure(
+                lambda d=bad_np_doc, f=np_fmt: check_document_invariants(d, f, f"{f}-illegal-{illegal_rsn}"),
+                f"non-paginated {np_fmt} carrying {illegal_rsn}",
+            )
+
+    base_pptx_ok = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": "Slide",
+        "pages": [
+            {
+                "page": 1,
+                "width_mpt": 960000,
+                "height_mpt": 540000,
+                "rotation_deg": 0,
+                "line_count": 1,
+                "utf8_bytes": 5,
+                "scalar_count": 5,
+                "image_count": 0,
+                "unmapped_glyph_count": 0,
+            }
+        ],
+        "blocks": [
+            {
+                "id": "p1",
+                "kind": "pptx:slide",
+                "doc_text_range": {"start_byte": 0, "end_byte": 5},
+                "children": ["b0"],
+                "loc": {"kind": "pptx:locator", "part": "ppt/slides/slide1.xml", "slide": 1},
+            },
+            {
+                "id": "b0",
+                "kind": "pptx:paragraph",
+                "parent": "p1",
+                "text": "Slide",
+                "doc_text_range": {"start_byte": 0, "end_byte": 5},
+                "loc": {"kind": "pptx:locator", "part": "ppt/slides/slide1.xml", "slide": 1, "paragraph_index": 0},
+            },
+        ],
+    }
+    bad_pptx_rot = copy.deepcopy(base_pptx_ok)
+    bad_pptx_rot["pages"][0]["rotation_deg"] = 90  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_pptx_rot, "pptx", "pptx-nonzero-rotation"),
+        "pptx rotation_deg=90 rejected",
+    )
+    bad_pptx_unmap = copy.deepcopy(base_pptx_ok)
+    bad_pptx_unmap["pages"][0]["unmapped_glyph_count"] = 1  # type: ignore[index]
+    bad_pptx_unmap["quality"] = {"status": "partial", "reasons": ["undecodable_glyphs"]}
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_pptx_unmap, "pptx", "pptx-nonzero-unmapped"),
+        "pptx unmapped_glyph_count=1 + undecodable_glyphs rejected",
+    )
+    bad_pptx_uncertain = copy.deepcopy(base_pptx_ok)
+    bad_pptx_uncertain["quality"] = {"status": "partial", "reasons": ["uncertain_reading_order"]}
+    assert_semantic_failure(
+        lambda: check_document_invariants(bad_pptx_uncertain, "pptx", "pptx-uncertain-reading-order"),
+        "pptx uncertain_reading_order rejected",
     )
     for bad_docx_part, bad_docx_idx in (("word/header1.xml", 0), ("word/document.xml", 42)):
         bad_docx_doc = {
