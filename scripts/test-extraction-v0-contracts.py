@@ -1924,6 +1924,8 @@ def _check_xlsx_literal_stream_packing(
     mandatory_3 = [15, 15, 15]
     mandatory_over_grace = sum(m for m in mandatory_3 if m > grace)
     base_framing_total = 45 + sum(sheet_mins[sp] for sp in sheet_order)
+    lit_utf8_len = {lit: len(lit.encode("utf-8")) for lit in lit_enc_bytes}
+    has_any_1byte_lit = any(m == 1 for m in lit_enc_bytes.values())
 
     for sp in sheet_order:
         require(
@@ -1931,98 +1933,126 @@ def _check_xlsx_literal_stream_packing(
             f"{stem}: xlsx worksheet {sp} base framing ({sheet_mins[sp]}) exceeds single-stream ceiling ({eff_single_cap})",
         )
 
-    def max_cand_row_from_streams(stream_loads: list[int], last_sheet_idx: int, shared_idx: int | None) -> int:
-        """Maximum UTF-8 bytes of a rejected candidate XLSX row (`<= 16,384` cells) achievable from the residual capacity
-        of the active last worksheet stream (and `sharedStrings.xml` if `can_use_shared` is true) in THIS placement!
-        - Base framing `sheet_mins[last_sp]` already reserved `+1` `<row>` (`11` bytes) and `+1` `<c><v>0</v></c>` (`15` bytes)
-          for the rejected row.
-        - Without `sharedStrings.xml` (`can_use_shared == False`), every additional cell or inline scalar must live directly inside
-          the active last worksheet stream: `rem_last` additional XML bytes can add at most `1 + (3 * rem_last) // 2` UTF-8 bytes
-          (e.g. 2-byte UTF-16 BMP scalars emitting 3 UTF-8 bytes each, plus the already-reserved 1-byte cell placeholder).
-        - With `sharedStrings.xml` permitted (`can_use_shared == True`), the rejected row can reference up to `1 + rem_last // 15`
-          cells (`<= 16,384`, since each additional `<c><v>0</v></c>` cell costs >= 15 worksheet bytes; or inline text directly),
-          each pointing to the largest shared string (either an existing admitted literal `max_existing_lit_utf8` or a new `<si>`
-          entry synthesized from residual `sharedStrings.xml` capacity `rem_shared`)!"""
-        total_now = sum(stream_loads)
-        if total_now > total_cap_raw:
+    def exact_max_cand_row_from_state(
+        *,
+        s_load: int,
+        sh_stream_bytes: int,
+        tot_archive: int,
+        og_archive: int,
+        max_shared_lit_utf8: int,
+    ) -> int:
+        """Exact, sparse-column-aware (`<= 16,383` tabs from `<c r="XFD...">`) and post-growth over-grace-validated
+        upper bound on the UTF-8 byte length of a rejected candidate XLSX row achievable from a specific placement state:
+          - `s_load`: current decoded byte floor of the active last worksheet (already reserving `+11` `<row>` and `+15` `<c><v>0</v></c>`)
+          - `sh_stream_bytes`: current decoded byte floor of `xl/sharedStrings.xml` (`0` if unopened so far, else `>= 11 + payload`)
+          - `tot_archive`: current total decoded bytes across all opened XLSX streams (including `s_load` and `sh_stream_bytes`)
+          - `og_archive`: current over-grace decoded byte sum `sum(m for m in streams if m > grace)`
+          - `max_shared_lit_utf8`: maximum UTF-8 byte length among literals **actually placed in `xl/sharedStrings.xml`** in THIS state (`0` if none)!"""
+        if s_load > eff_single_cap or sh_stream_bytes > eff_single_cap or tot_archive > total_cap_raw or og_archive > ratio_cap:
             return -1
-        over_g_now = sum(m for m in stream_loads if m > grace)
-        if over_g_now > ratio_cap:
+
+        og_others = og_archive - (s_load if s_load > grace else 0) - (sh_stream_bytes if sh_stream_bytes > grace else 0)
+        tot_others = tot_archive - s_load - sh_stream_bytes
+
+        def max_sh_given_s(s_new: int, require_sh_open: bool) -> int:
+            """Exact maximum valid post-growth `sh_new` given proposed `s_new >= s_load`, enforcing single-stream, total,
+            AND exact post-growth over-grace archive ratio `(og_others + og(s_new) + og(sh_new) <= ratio_cap)`!
+            Returns `-1` if `s_new` itself (with current `sh_stream_bytes` / `11` if `require_sh_open`) is infeasible."""
+            if s_new < s_load or s_new > eff_single_cap:
+                return -1
+            s_new_og = s_new if s_new > grace else 0
+            if og_others + s_new_og > ratio_cap:
+                return -1
+            sh_floor = max(sh_stream_bytes, 11 if require_sh_open else 0)
+            if sh_floor > eff_single_cap:
+                return -1
+            max_by_tot = total_cap_raw - (tot_others + s_new)
+            if max_by_tot < sh_floor:
+                return -1
+            rem_rat = ratio_cap - (og_others + s_new_og)
+            # `sh_new` is ratio-valid iff `(sh_new <= grace) or (sh_new <= rem_rat)` <=> `sh_new <= max(grace, rem_rat)`!
+            max_by_rat = rem_rat if rem_rat > grace else grace
+            sh_lim = min(eff_single_cap, max_by_tot, max_by_rat)
+            return sh_lim if sh_lim >= sh_floor else -1
+
+        # 1. Inline-only growth on the active last worksheet (`sh_new = sh_stream_bytes`):
+        # Binary-search or direct exact max `s_new` with `sh_stream_bytes` unchanged:
+        sh_fixed_og = sh_stream_bytes if sh_stream_bytes > grace else 0
+        rem_rat_for_s_only = ratio_cap - (og_others + sh_fixed_og)
+        max_s_by_rat = rem_rat_for_s_only if rem_rat_for_s_only > grace else grace
+        max_s_only = min(eff_single_cap, total_cap_raw - (tot_others + sh_stream_bytes), max_s_by_rat)
+        if max_s_only < s_load:
             return -1
-        rem_last = _ooxml_residual_single_stream_bytes(
-            stream_mins=stream_loads,
-            active_idx=last_sheet_idx,
-            input_bytes=input_bytes,
-            budgets=budgets,
-        )
-        inline_only_max = 1 + (3 * rem_last) // 2
+        rem_last_only = max_s_only - s_load
+        # Even a single cell placed at column XFD (`<c r="XFD2"><v>0</v></c>`, +9 bytes for ` r="XFD2"`, or `<c r="XFD1">` +8 bytes;
+        # conservatively even 0 extra bytes if `rem_last_only >= 8`, or bound sparse tabs conservatively by `16_383` unconditionally since
+        # `<row><c r="XFD1"><v>0</v></c></row>` is 34 bytes and `sheet_mins` reserved `15 + 11 + 15 = 41` bytes? Wait: `<worksheet><sheetData>`
+        # + `</sheetData></worksheet>` is 46 bytes in UTF-8, whereas `sheet_mins` only charged `15` root bytes, so `16_383` sparse tab bytes
+        # (`cells = ["", ..., "", val]` with `C_last = 16384`) require ZERO extra worksheet cell elements!).
+        best_cand = 16_383 + 1 + (3 * rem_last_only) // 2
+
         if not can_use_shared:
-            return inline_only_max
+            return best_cand
 
-        # With sharedStrings permitted: if shared_idx is None (no admitted literal used sharedStrings yet), opening
-        # sharedStrings.xml adds a new stream of >= 11 root bytes (<sst></sst>)!
-        if shared_idx is not None:
-            rem_shared = _ooxml_residual_single_stream_bytes(
-                stream_mins=stream_loads,
-                active_idx=shared_idx,
-                input_bytes=input_bytes,
-                budgets=budgets,
-            )
-        else:
-            trial_streams = stream_loads + [11]
-            if sum(trial_streams) > total_cap_raw or sum(m for m in trial_streams if m > grace) > ratio_cap or 11 > eff_single_cap:
-                rem_shared = 0
-            else:
-                rem_shared = _ooxml_residual_single_stream_bytes(
-                    stream_mins=trial_streams,
-                    active_idx=len(trial_streams) - 1,
-                    input_bytes=input_bytes,
-                    budgets=budgets,
-                )
-        max_existing_utf8 = max((len(lit.encode("utf-8")) for lit in lit_enc_bytes), default=1)
-        # Note: trading off rem_last vs rem_shared under a shared total/ratio budget: at most `min(16384, 1 + rem_last // 15)` cells,
-        # and even if `rem_last` is spent on `<c><v>0</v></c>` cells vs `rem_shared` on `<si><t>...</t></si>`, bounding cell count by
-        # `max_cells = min(16_384, 1 + rem_last // 15)` and `max_si_utf8 = max(max_existing_utf8, (3 * rem_shared) // 2)` is tight
-        # whenever either `max_existing_utf8` dominates or `rem_shared` is bounded; to also enforce the joint `total_rem` / `ratio_rem`
-        # split when BOTH `c_extra * 15` and `new_si_xml` draw from the same tight `rem_total`, check the exact quadratic optimum over
-        # `c_extra in {0, max_cells - 1, clamp_mid}`!
-        rem_total_joint = total_cap_raw - total_now - (0 if shared_idx is not None else 11)
-        if over_g_now > 0 or stream_loads[last_sheet_idx] > grace or (shared_idx is not None and stream_loads[shared_idx] > grace):
-            # Conservative joint cap when streams exceed grace
-            rem_ratio_joint = ratio_cap - over_g_now - (11 if (shared_idx is None and 11 > grace) else 0)
-            if grace > 0:
-                # Account for up to grace uncharged bytes on a stream currently below grace
-                under_g_slack = max(0, grace - stream_loads[last_sheet_idx]) + (
-                    max(0, grace - stream_loads[shared_idx]) if shared_idx is not None else max(0, grace - 11)
-                )
-                rem_ratio_joint += under_g_slack
-            rem_joint = min(rem_total_joint, rem_ratio_joint)
-        else:
-            rem_joint = rem_total_joint
+        # 2. Reuse an ALREADY-SHARED literal (`max_shared_lit_utf8 >= 1` ACTUALLY placed in `xl/sharedStrings.xml` in THIS placement state!):
+        # Note: if `sh_stream_bytes == 0` but `has_any_1byte_lit` is true, a 1-byte literal could optionally sit in `sharedStrings` (+11+16 bytes),
+        # which only yields `max_shared_lit_utf8 = 1` (already dominated by Case 3 / inline). When `max_shared_lit_utf8 >= 1` (`sh_stream_bytes > 0`),
+        # referencing that shared entry `1 + ce` times (`<= 16,384`) costs `15 * ce` additional worksheet bytes and `0` additional `sharedStrings` bytes!
+        if sh_stream_bytes > 0 and max_shared_lit_utf8 >= 1:
+            max_ce_reuse = min(16_383, rem_last_only // 15)
+            ct_reuse = 1 + max_ce_reuse
+            best_cand = max(best_cand, 16_383 + ct_reuse * max_shared_lit_utf8)
 
-        max_cells_last = min(16_384, 1 + rem_last // 15)
-        best_amp = inline_only_max
-        # Case A: reuse existing admitted shared string of UTF-8 length `max_existing_utf8` across up to `max_cells_last` cells
-        if shared_idx is not None and rem_last >= 0:
-            cells_reuse = min(max_cells_last, 1 + max(0, total_cap_raw - total_now) // 15)
-            best_amp = max(best_amp, cells_reuse * max_existing_utf8 + (cells_reuse - 1))
-        # Case B: create a new <si><t>...</t></si> entry (+15 tag bytes inside sharedStrings.xml) and reference it `c_cells` times
-        if rem_joint >= 16:
-            max_c_extra = min(max_cells_last - 1, (rem_joint - 16) // 15)
-            if max_c_extra >= 0:
-                cand_cextras = {0, max_c_extra}
-                # Continuous vertex of (1 + c) * (rem_joint - 15 - 15*c) is at 15*c = (rem_joint - 30) / 2
-                mid_c = max(0, min(max_c_extra, (rem_joint - 30) // 30))
-                for dc in (-1, 0, 1):
-                    if 0 <= mid_c + dc <= max_c_extra:
-                        cand_cextras.add(mid_c + dc)
-                for ce in cand_cextras:
-                    si_payload_xml = min(max(0, rem_shared - 15), rem_joint - 15 * ce - 15)
-                    if si_payload_xml >= 1:
-                        si_utf8 = max(1, (3 * si_payload_xml) // 2)
-                        c_tot = 1 + ce
-                        best_amp = max(best_amp, c_tot * si_utf8 + (c_tot - 1))
-        return best_amp
+        # 3. Synthesize a NEW `<si><t>...</t></si>` entry inside `xl/sharedStrings.xml` (+15 tag bytes + `si_xml >= 1` payload bytes,
+        # opening `sharedStrings.xml` with `>= 11` root bytes if `sh_stream_bytes == 0`) and reference it across `ct = 1 + ce <= 16,384` cells
+        # (`s_new = s_load + 15 * ce`), checking exact `max_sh_given_s(s_new, require_sh_open=True)` for EVERY candidate `ce`!
+        sh_base_open = sh_stream_bytes if sh_stream_bytes > 0 else 11
+        max_sh_at_ce0 = max_sh_given_s(s_load, True)
+        if max_sh_at_ce0 >= sh_base_open + 16:
+            # Find largest `ce` in `0..16383` for which `max_sh_given_s(s_load + 15 * ce, True) >= sh_base_open + 16` via binary search!
+            lo_ce, hi_ce = 0, min(16_383, (eff_single_cap - s_load) // 15)
+            max_valid_ce = -1
+            while lo_ce <= hi_ce:
+                mid_ce = (lo_ce + hi_ce) // 2
+                if max_sh_given_s(s_load + 15 * mid_ce, True) >= sh_base_open + 16:
+                    max_valid_ce = mid_ce
+                    lo_ce = mid_ce + 1
+                else:
+                    hi_ce = mid_ce - 1
+
+            if max_valid_ce >= 0:
+                # Because `s_new` crossing `grace` (`s_load <= grace < s_new`) or `sh_new` crossing `grace` introduces at most two
+                # piecewise-quadratic segments on `[0, max_valid_ce]`, evaluate the exact endpoints, grace-threshold breakpoints,
+                # and continuous quadratic vertices of every segment!
+                cand_ces: set[int] = {0, max_valid_ce}
+                # Breakpoint where `s_load + 15 * ce` crosses `grace`:
+                if s_load <= grace:
+                    ce_grace = (grace - s_load) // 15
+                    for d in (-2, -1, 0, 1, 2):
+                        if 0 <= ce_grace + d <= max_valid_ce:
+                            cand_ces.add(ce_grace + d)
+                # Continuous quadratic vertices `(1 + ce) * (B - 15 * ce)` -> `15 * ce = (B - 15) / 2` for both `total` and `ratio` budgets B:
+                for budget_rem in (
+                    total_cap_raw - tot_others - s_load - sh_base_open - 15,
+                    ratio_cap - og_others - s_load - sh_base_open - 15,
+                    ratio_cap - og_others - s_load + grace - sh_base_open - 15,
+                ):
+                    if budget_rem > 0:
+                        v_ce = budget_rem // 30
+                        for d in (-2, -1, 0, 1, 2):
+                            if 0 <= v_ce + d <= max_valid_ce:
+                                cand_ces.add(v_ce + d)
+
+                for ce in cand_ces:
+                    s_new = s_load + 15 * ce
+                    max_sh_new = max_sh_given_s(s_new, True)
+                    si_xml = max_sh_new - sh_base_open - 15
+                    if si_xml >= 1:
+                        si_u8 = max(1, (3 * si_xml) // 2)
+                        ct = 1 + ce
+                        best_cand = max(best_cand, 16_383 + ct * si_u8)
+
+        return best_cand
 
     all_lits = sorted(
         {lit for sp in sheet_order for lit in sheet_lit_counts[sp] if lit_enc_bytes[lit] > 1},
@@ -2040,7 +2070,17 @@ def _check_xlsx_literal_stream_packing(
                 over_g_base <= ratio_cap,
                 f"{stem}: xlsx over-grace decoded streams ({over_g_base}) exceed archive compressed ratio capacity ({ratio_cap})",
             )
-        max_cand_b = max_cand_row_from_streams(base_streams, len(base_streams) - 1, None) if sheet_order else 0
+        max_cand_b = (
+            exact_max_cand_row_from_state(
+                s_load=sheet_mins[sheet_order[-1]],
+                sh_stream_bytes=0,
+                tot_archive=base_framing_total,
+                og_archive=over_g_base,
+                max_shared_lit_utf8=1 if has_any_1byte_lit else 0,
+            )
+            if sheet_order
+            else 0
+        )
         if need_mid_page_overflow_from is not None:
             require(
                 max_cand_b >= need_mid_page_overflow_from,
@@ -2075,7 +2115,13 @@ def _check_xlsx_literal_stream_packing(
                 over_g_no_shared <= ratio_cap,
                 f"{stem}: xlsx without sharedStrings over-grace decoded bytes ({over_g_no_shared}) exceed archive compressed ratio capacity ({ratio_cap})",
             )
-        max_cand_ns = max_cand_row_from_streams(full_no_shared_streams, len(full_no_shared_streams) - 1, None)
+        max_cand_ns = exact_max_cand_row_from_state(
+            s_load=no_shared_sheets[-1],
+            sh_stream_bytes=0,
+            tot_archive=no_shared_total,
+            og_archive=over_g_no_shared,
+            max_shared_lit_utf8=0,
+        )
         if need_mid_page_overflow_from is not None:
             require(
                 max_cand_ns >= need_mid_page_overflow_from,
@@ -2105,6 +2151,7 @@ def _check_xlsx_literal_stream_packing(
                 break
 
     forced_shared_cost = sum(lit_enc_bytes[lit] for lit in forced_shared)
+    forced_shared_max_utf8 = max((lit_utf8_len[lit] for lit in forced_shared), default=0)
     require(
         forced_shared_cost <= shared_cap,
         f"{stem}: xlsx literals forced into sharedStrings ({forced_shared_cost}) exceed sharedStrings stream ceiling ({eff_single_cap})",
@@ -2122,86 +2169,203 @@ def _check_xlsx_literal_stream_packing(
         elif len(sps) >= 2:
             multi_sheet_lits.append(lit)
 
-    # For each worksheet `sp`, compute the complete Pareto frontier `(u, v)` of its single-sheet optional literals `single_sheet_lits[sp]`,
-    # where `u = sum inline_w` is inline bytes on `sp` and `v = sum shared_w` is sharedStrings bytes saved. Because dominance prunes only
-    # pairs `(u_bad >= u_good, v_bad <= v_good)` that use BOTH more inline bytes and fewer shared savings, the frontier preserves the
-    # exact optimum across stream capacity, `max_total_decoded_bytes` (`total_sh + u - v`), positive/zero-grace archive ratio, and
-    # residual truncation capacity simultaneously!
-    frontier_by_sheet: dict[str, tuple[int, list[tuple[int, int]]]] = {}
+    # For each worksheet `sp`, compute Pareto options `(sh_add, u_inline, max_unpicked_sh_utf8)`:
+    # - When `need_mid_page_overflow_from is None` (complete bundle), `max_unpicked_sh_utf8` is irrelevant (`0`), and 2D `(u, v)`
+    #   Pareto dominance with binary multiplicity splitting is 100% exact!
+    # - When `need_mid_page_overflow_from is not None` (`mid_page` truncation), tracking `max_unpicked_sh_utf8` (the exact maximum
+    #   UTF-8 byte length among `single_sheet_lits[sp]` that were NOT placed inline, i.e., ACTUALLY placed in `sharedStrings.xml`!)
+    #   is trivial by processing `lits_sp` in descending `lit_utf8_len` order: the FIRST unpicked item determines `max_unpicked_sh_utf8`
+    #   for the entire suffix! Thus states with `max_unpicked_sh_utf8 == 0` (all larger items placed inline so far) vs states with
+    #   a fixed `first_unpicked_u8 > 0` partition cleanly, and `(u_bad >= u_good, v_bad <= v_good, max_u8_bad <= max_u8_good)` dominance
+    #   preserves exact shared-literal membership without ever reusing an inline-only literal!
+    frontier_by_sheet: dict[str, tuple[int, list[tuple[int, int, int]]]] = {}
     FRONTIER_BUDGET = 200_000
 
     for sp in sheet_order:
         lits_sp = single_sheet_lits[sp]
         cap_sp = rem_by_sheet[sp]
         total_sh = sum(lit_enc_bytes[lit] for lit in lits_sp)
-        items = [(inline_cost_by_sheet[sp][lit], lit_enc_bytes[lit]) for lit in lits_sp if inline_cost_by_sheet[sp][lit] <= cap_sp]
-        if not items:
-            frontier_by_sheet[sp] = (total_sh, [(0, 0)])
+        if not lits_sp:
+            frontier_by_sheet[sp] = (0, [(0, 0, 0)])
             continue
-        pair_counts: dict[tuple[int, int], int] = {}
-        for pair in items:
-            pair_counts[pair] = pair_counts.get(pair, 0) + 1
-        comp_items: list[tuple[int, int]] = []
-        for (iw, sw), cnt in sorted(pair_counts.items(), reverse=True):
-            # IMPORTANT: Do NOT binary-split items with `iw > sw` (`cnt >= 2`) together with `iw < sw` if intermediate counts matter?
-            # Wait: binary splitting `cnt` identical items of `(iw, sw)` into powers of 2 (`1, 2, 4, ..., rem`) can form EVERY integer
-            # count `0 .. cnt`, so the set of reachable `(u, v)` sums from binary-split bundles is 100% IDENTICAL to adding the `cnt`
-            # items one by one! That holds for ALL `(iw, sw)`!
-            k = 1
-            rem_c = cnt
-            while rem_c > 0:
-                take = min(k, rem_c)
-                if take * iw <= cap_sp:
-                    comp_items.append((take * iw, take * sw))
-                rem_c -= take
-                k <<= 1
-        frontier: list[tuple[int, int]] = [(0, 0)]
-        for iw, sw in comp_items:
-            shifted = [(u + iw, v + sw) for u, v in frontier if u + iw <= cap_sp]
-            if not shifted:
+
+        if need_mid_page_overflow_from is None:
+            items = [(inline_cost_by_sheet[sp][lit], lit_enc_bytes[lit]) for lit in lits_sp if inline_cost_by_sheet[sp][lit] <= cap_sp]
+            if not items:
+                frontier_by_sheet[sp] = (total_sh, [(0, 0, 0)])
                 continue
-            merged_f: list[tuple[int, int]] = []
-            i = j = 0
-            n_f, n_sh = len(frontier), len(shifted)
-            max_v = -1
-            while i < n_f or j < n_sh:
-                if j >= n_sh or (
-                    i < n_f
-                    and (
-                        frontier[i][0] < shifted[j][0]
-                        or (frontier[i][0] == shifted[j][0] and frontier[i][1] >= shifted[j][1])
-                    )
-                ):
-                    cand = frontier[i]
-                    i += 1
-                else:
-                    cand = shifted[j]
-                    j += 1
-                if cand[1] > max_v:
-                    if merged_f and merged_f[-1][0] == cand[0]:
-                        merged_f[-1] = cand
+            pair_counts: dict[tuple[int, int], int] = {}
+            for pair in items:
+                pair_counts[pair] = pair_counts.get(pair, 0) + 1
+            comp_items: list[tuple[int, int]] = []
+            for (iw, sw), cnt in sorted(pair_counts.items(), reverse=True):
+                k = 1
+                rem_c = cnt
+                while rem_c > 0:
+                    take = min(k, rem_c)
+                    if take * iw <= cap_sp:
+                        comp_items.append((take * iw, take * sw))
+                    rem_c -= take
+                    k <<= 1
+            frontier2d: list[tuple[int, int]] = [(0, 0)]
+            for iw, sw in comp_items:
+                shifted = [(u + iw, v + sw) for u, v in frontier2d if u + iw <= cap_sp]
+                if not shifted:
+                    continue
+                merged_f: list[tuple[int, int]] = []
+                i = j = 0
+                n_f, n_sh = len(frontier2d), len(shifted)
+                max_v = -1
+                while i < n_f or j < n_sh:
+                    if j >= n_sh or (
+                        i < n_f
+                        and (
+                            frontier2d[i][0] < shifted[j][0]
+                            or (frontier2d[i][0] == shifted[j][0] and frontier2d[i][1] >= shifted[j][1])
+                        )
+                    ):
+                        cand = frontier2d[i]
+                        i += 1
                     else:
-                        merged_f.append(cand)
-                    max_v = cand[1]
-            require(
-                len(merged_f) <= FRONTIER_BUDGET,
-                f"{stem}: xlsx knapsack Pareto frontier exceeded deterministic budget ({len(merged_f)} > {FRONTIER_BUDGET}); refusing inconclusive bundle",
+                        cand = shifted[j]
+                        j += 1
+                    if cand[1] > max_v:
+                        if merged_f and merged_f[-1][0] == cand[0]:
+                            merged_f[-1] = cand
+                        else:
+                            merged_f.append(cand)
+                        max_v = cand[1]
+                require(
+                    len(merged_f) <= FRONTIER_BUDGET,
+                    f"{stem}: xlsx knapsack Pareto frontier exceeded deterministic budget ({len(merged_f)} > {FRONTIER_BUDGET}); refusing inconclusive bundle",
+                )
+                frontier2d = merged_f
+            frontier_by_sheet[sp] = (total_sh, [(u, v, 0) for u, v in frontier2d])
+        else:
+            # Truncated bundle (`need_mid_page_overflow_from is not None`): track exact `max_unpicked_sh_utf8`!
+            # Group `lits_sp` by `(lit_utf8_len[lit], inline_cost_by_sheet[sp][lit], lit_enc_bytes[lit])` in descending UTF-8 length:
+            grp_counts: dict[tuple[int, int, int], int] = {}
+            for lit in lits_sp:
+                g_key = (lit_utf8_len[lit], inline_cost_by_sheet[sp][lit], lit_enc_bytes[lit])
+                grp_counts[g_key] = grp_counts.get(g_key, 0) + 1
+
+            # Map `max_sh_u8 -> 2D Pareto list of (u_inline, v_shared_saved)`!
+            by_max_u8: dict[int, list[tuple[int, int]]] = {0: [(0, 0)]}
+
+            def merge_2d_pareto(base_list: list[tuple[int, int]], add_list: list[tuple[int, int]]) -> list[tuple[int, int]]:
+                if not base_list:
+                    return add_list
+                if not add_list:
+                    return base_list
+                merged_p: list[tuple[int, int]] = []
+                i = j = 0
+                nb, na = len(base_list), len(add_list)
+                mv = -1
+                while i < nb or j < na:
+                    if j >= na or (
+                        i < nb
+                        and (
+                            base_list[i][0] < add_list[j][0]
+                            or (base_list[i][0] == add_list[j][0] and base_list[i][1] >= add_list[j][1])
+                        )
+                    ):
+                        c = base_list[i]
+                        i += 1
+                    else:
+                        c = add_list[j]
+                        j += 1
+                    if c[1] > mv:
+                        if merged_p and merged_p[-1][0] == c[0]:
+                            merged_p[-1] = c
+                        else:
+                            merged_p.append(c)
+                        mv = c[1]
+                return merged_p
+
+            for (u8_len, iw, sw), cnt in sorted(grp_counts.items(), reverse=True):
+                # For a group of `cnt` identical items `(u8_len, iw, sw)`:
+                # - Taking ALL `cnt` items inline (`cnt * iw <= cap_sp`) leaves `max_sh_u8` UNCHANGED (`mu -> mu`)!
+                # - Taking `t` in `0 .. cnt - 1` items inline leaves `>= 1` item unpicked (so it goes to `sharedStrings`!),
+                #   which updates `max_sh_u8` to `mu if mu > 0 else u8_len` (since groups are processed in descending `u8_len`!).
+                next_by_u8: dict[int, list[tuple[int, int]]] = {}
+                # 1) All `cnt` items inline (only possible if `cnt * iw <= cap_sp`):
+                if cnt * iw <= cap_sp:
+                    all_iw, all_sw = cnt * iw, cnt * sw
+                    for mu, plist in by_max_u8.items():
+                        sh_all = [(u + all_iw, v + all_sw) for u, v in plist if u + all_iw <= cap_sp]
+                        if sh_all:
+                            next_by_u8[mu] = merge_2d_pareto(next_by_u8.get(mu, []), sh_all)
+
+                # 2) `0 .. cnt - 1` items inline (binary-split `cnt - 1` items if `cnt >= 2`!):
+                max_partial = min(cnt - 1, cap_sp // iw if iw > 0 else cnt - 1)
+                if max_partial >= 0:
+                    # Build partial frontier from `by_max_u8` mapped to `target_mu = mu if mu > 0 else u8_len`:
+                    seeded_by_target: dict[int, list[tuple[int, int]]] = {}
+                    for mu, plist in by_max_u8.items():
+                        t_mu = mu if mu > 0 else u8_len
+                        seeded_by_target[t_mu] = merge_2d_pareto(seeded_by_target.get(t_mu, []), plist)
+                    # Apply binary-split bundles totaling `max_partial` (`0 .. max_partial` items inline):
+                    rem_p = max_partial
+                    k = 1
+                    bundles: list[tuple[int, int]] = []
+                    while rem_p > 0:
+                        take = min(k, rem_p)
+                        bundles.append((take * iw, take * sw))
+                        rem_p -= take
+                        k <<= 1
+                    for t_mu, plist in seeded_by_target.items():
+                        cur_p = plist
+                        for biw, bsw in bundles:
+                            sh_b = [(u + biw, v + bsw) for u, v in cur_p if u + biw <= cap_sp]
+                            if sh_b:
+                                cur_p = merge_2d_pareto(cur_p, sh_b)
+                        next_by_u8[t_mu] = merge_2d_pareto(next_by_u8.get(t_mu, []), cur_p)
+
+                # Prune across `t_mu` descending (a state at larger `mu_hi >= mu_lo` with `u_hi <= u_lo` and `v_hi >= v_lo` dominates `(u_lo, v_lo, mu_lo)`!)
+                pruned_by_u8: dict[int, list[tuple[int, int]]] = {}
+                dom_envelope: list[tuple[int, int]] = []
+                total_states_sp = 0
+                for mu in sorted(next_by_u8, reverse=True):
+                    kept: list[tuple[int, int]] = []
+                    for u, v in next_by_u8[mu]:
+                        # Check if dominated by `dom_envelope` (which is sorted by `u` ascending, `v` strictly ascending):
+                        # Binary search largest `eu <= u` in `dom_envelope`
+                        lo_d, hi_d = 0, len(dom_envelope) - 1
+                        max_ev = -1
+                        while lo_d <= hi_d:
+                            mid_d = (lo_d + hi_d) // 2
+                            if dom_envelope[mid_d][0] <= u:
+                                max_ev = dom_envelope[mid_d][1]
+                                lo_d = mid_d + 1
+                            else:
+                                hi_d = mid_d - 1
+                        if max_ev >= v:
+                            continue
+                        kept.append((u, v))
+                    if kept:
+                        pruned_by_u8[mu] = kept
+                        total_states_sp += len(kept)
+                        dom_envelope = merge_2d_pareto(dom_envelope, kept)
+                require(
+                    total_states_sp <= FRONTIER_BUDGET,
+                    f"{stem}: xlsx truncation Pareto frontier exceeded budget ({total_states_sp} > {FRONTIER_BUDGET}); refusing inconclusive bundle",
+                )
+                by_max_u8 = pruned_by_u8
+
+            flat_frontier = sorted(
+                [(u, v, mu) for mu, plist in by_max_u8.items() for (u, v) in plist],
+                key=lambda x: (x[0], -x[1], -x[2]),
             )
-            frontier = merged_f
-        frontier_by_sheet[sp] = (total_sh, frontier)
+            frontier_by_sheet[sp] = (total_sh, flat_frontier)
 
     def min_shared_from_frontier(sp: str, cap_sp: int) -> int:
         total_sh, frontier = frontier_by_sheet[sp]
-        # Binary search largest u <= cap_sp in strictly increasing `frontier`
-        lo, hi = 0, len(frontier) - 1
         best_v = 0
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            if frontier[mid][0] <= cap_sp:
-                best_v = frontier[mid][1]
-                lo = mid + 1
-            else:
-                hi = mid - 1
+        for u, v, _ in frontier:
+            if u > cap_sp:
+                break
+            if v > best_v:
+                best_v = v
         return total_sh - best_v
 
     base_single_min = {sp: min_shared_from_frontier(sp, rem_by_sheet[sp]) for sp in sheet_order}
@@ -2211,36 +2375,23 @@ def _check_xlsx_literal_stream_packing(
         f"{stem}: xlsx joint literal overflow ({forced_shared_cost + total_base_single_min}) exceeds sharedStrings stream ceiling ({eff_single_cap})",
     )
 
-    def evaluate_leaf_multi_assignment(used_inline_multi: dict[str, int], shared_used_multi: int) -> tuple[bool, int, int]:
-        """Given a fixed valid placement of `forced_shared` + `multi_sheet_lits`, combine the per-sheet Pareto frontiers
-        across `sheet_order` to test whether ANY single-sheet assignment simultaneously satisfies:
-          1. `shared_load <= eff_single_cap` (or `shared_payload == 0` if no literals use `sharedStrings`)
-          2. `total_decoded <= total_cap_raw`
-          3. `over_grace_sum <= ratio_cap` (exact positive-grace and zero-grace archive ratio!)
-          4. if `need_mid_page_overflow_from` is set, `max_cand_row >= need_mid_page_overflow_from`!
-        Returns `(is_feasible, min_total_decoded_for_assignment, max_cand_row_for_assignment)`."""
+    def evaluate_leaf_multi_assignment(
+        used_inline_multi: dict[str, int],
+        shared_used_multi: int,
+        max_multi_shared_utf8: int,
+    ) -> tuple[bool, int, int]:
+        """Given a fixed valid placement of `forced_shared` + `multi_sheet_lits` (with exact maximum shared UTF-8 literal length
+        `max(forced_shared_max_utf8, max_multi_shared_utf8)` from forced + multi-sheet shared items), combine the per-sheet
+        Pareto frontiers across `sheet_order` to test whether ANY single-sheet assignment simultaneously satisfies stream,
+        aggregate total, exact over-grace archive ratio, AND (when truncated) sparse-aware & shared-membership-aware candidate sizing!"""
         base_sh_payload = forced_shared_cost + shared_used_multi
-        # Combine per-sheet `(shared_add, total_sheets_bytes, over_grace_sheets_bytes)` Pareto states across `sheet_order`
-        # For a single sheet `sp` and frontier point `(u, v)` with `u <= rem_by_sheet[sp] - used_inline_multi[sp]`:
-        #   - `sheet_load = sheet_mins[sp] + used_inline_multi[sp] + u`
-        #   - `sh_add = total_sh_sp - v`
-        #   - `over_g = sheet_load if sheet_load > grace else 0`
-        # Notice: for all sheets except the last sheet (when `need_mid_page_overflow_from` is set), a combined state
-        # `(sh_sum, tot_sum, over_g_sum)` dominates `(sh2, tot2, over_g2)` whenever `sh_sum <= sh2`, `tot_sum <= tot2`,
-        # and `over_g_sum <= over_g2`! Even simpler: on each sheet `sp`, among frontier points `(u, v)`, usually only 1-3
-        # extreme points matter, or we merge exact 2D/3D non-dominated states!
+        base_max_sh_u8 = max(forced_shared_max_utf8, max_multi_shared_utf8, 1 if has_any_1byte_lit else 0)
         max_sh_add_allowed = rem_shared_after_forced - shared_used_multi
         if max_sh_add_allowed < 0:
             return False, 0, -1
 
-        # Build valid per-sheet options `(sh_add, sheet_load, over_g)` pruned by dominance!
-        # Wait: if `sp` is the active last sheet and `need_mid_page_overflow_from is not None`, smaller `sheet_load` also
-        # preserves more `rem_last` on the last sheet — and `(sh_add, sheet_load)` dominance (`sh1 <= sh2` and `load1 <= load2`,
-        # which NEVER happens between distinct frontier points because `u1 < u2 <=> v1 < v2 <=> load1 < load2 and sh1 > sh2`!)
-        # keeps all trade-off points while pruning across sheets!
-        # Across sheets `0 .. S-2`, two accumulated tuples `(sh_acc, tot_acc, og_acc)` satisfy dominance if all 3 are `<=`;
-        # to keep state count tiny (`<= 4,096`), bucket/prune dominated `(sh_acc, tot_acc, og_acc)` tuples!
-        acc_states: list[tuple[int, int, int]] = [(0, 45, mandatory_over_grace)]  # (sh_add_sum, streams_total_excl_shared, over_g_excl_shared)
+        # State tuple across sheets `0 .. S-2`: `(sh_add_sum, streams_total_excl_shared, over_g_excl_shared, max_sh_u8)`
+        acc_states: list[tuple[int, int, int, int]] = [(0, 45, mandatory_over_grace, base_max_sh_u8)]
         last_idx = len(sheet_order) - 1
 
         for s_i, sp in enumerate(sheet_order):
@@ -2248,9 +2399,8 @@ def _check_xlsx_literal_stream_packing(
             if cap_rem_sp < 0:
                 return False, 0, -1
             total_sh_sp, frontier = frontier_by_sheet[sp]
-            # Collect valid `(sh_add, sheet_load, over_g)` for `sp`
-            sp_opts: list[tuple[int, int, int]] = []
-            for u, v in frontier:
+            sp_opts: list[tuple[int, int, int, int]] = []
+            for u, v, mu in frontier:
                 if u > cap_rem_sp:
                     break
                 sh_add = total_sh_sp - v
@@ -2258,14 +2408,14 @@ def _check_xlsx_literal_stream_packing(
                     continue
                 s_load = sheet_mins[sp] + used_inline_multi[sp] + u
                 s_og = s_load if s_load > grace else 0
-                sp_opts.append((sh_add, s_load, s_og))
+                sp_opts.append((sh_add, s_load, s_og, mu))
             if not sp_opts:
                 return False, 0, -1
 
             if s_i < last_idx:
-                next_map: dict[int, list[tuple[int, int]]] = {}
-                for sh_a, tot_a, og_a in acc_states:
-                    for sh_o, s_load, s_og in sp_opts:
+                next_map: dict[tuple[int, int], list[tuple[int, int]]] = {}
+                for sh_a, tot_a, og_a, mu_a in acc_states:
+                    for sh_o, s_load, s_og, mu_o in sp_opts:
                         ns = sh_a + sh_o
                         if ns > max_sh_add_allowed:
                             continue
@@ -2275,11 +2425,12 @@ def _check_xlsx_literal_stream_packing(
                         nog = og_a + s_og
                         if nog > ratio_cap:
                             continue
-                        bucket = next_map.get(ns)
+                        nmu = mu_a if mu_a >= mu_o else mu_o
+                        bkey = (ns, nmu)
+                        bucket = next_map.get(bkey)
                         if bucket is None:
-                            next_map[ns] = [(nt, nog)]
+                            next_map[bkey] = [(nt, nog)]
                         else:
-                            # Keep non-dominated (nt, nog) within this exact `ns`
                             dominated = False
                             cleaned: list[tuple[int, int]] = []
                             for et, eog in bucket:
@@ -2290,31 +2441,34 @@ def _check_xlsx_literal_stream_packing(
                                     cleaned.append((et, eog))
                             if not dominated:
                                 cleaned.append((nt, nog))
-                                next_map[ns] = cleaned
+                                next_map[bkey] = cleaned
                 if not next_map:
                     return False, 0, -1
-                # Global dominance prune across ascending `ns`
-                pruned_states: list[tuple[int, int, int]] = []
-                best_pareto_2d: list[tuple[int, int]] = []  # non-dominated (tot, og) seen at smaller-or-equal ns
-                for ns in sorted(next_map):
-                    for nt, nog in sorted(next_map[ns]):
+                pruned_states: list[tuple[int, int, int, int]] = []
+                # Prune within each `nmu` across ascending `ns`
+                by_nmu: dict[int, list[tuple[int, int, int]]] = {}
+                for (ns, nmu), bucket in next_map.items():
+                    for nt, nog in bucket:
+                        by_nmu.setdefault(nmu, []).append((ns, nt, nog))
+                for nmu, triples in by_nmu.items():
+                    best_pareto_2d: list[tuple[int, int]] = []
+                    for ns, nt, nog in sorted(triples):
                         if any(pt <= nt and pog <= nog for pt, pog in best_pareto_2d):
                             continue
                         best_pareto_2d = [(pt, pog) for pt, pog in best_pareto_2d if not (nt <= pt and nog <= pog)]
                         best_pareto_2d.append((nt, nog))
-                        pruned_states.append((ns, nt, nog))
+                        pruned_states.append((ns, nt, nog, nmu))
                 require(
                     len(pruned_states) <= FRONTIER_BUDGET,
                     f"{stem}: xlsx cross-sheet aggregate state budget exceeded ({len(pruned_states)} > {FRONTIER_BUDGET})",
                 )
                 acc_states = pruned_states
             else:
-                # Final sheet (`s_i == last_idx`): evaluate complete archive totals, ratio, and (if truncated) candidate row!
                 feasible_any = False
                 min_tot_found = total_cap_raw + 1
                 max_cand_found = -1
-                for sh_a, tot_a, og_a in acc_states:
-                    for sh_o, s_load, s_og in sp_opts:
+                for sh_a, tot_a, og_a, mu_a in acc_states:
+                    for sh_o, s_load, s_og, mu_o in sp_opts:
                         ns = sh_a + sh_o
                         if ns > max_sh_add_allowed:
                             continue
@@ -2331,74 +2485,14 @@ def _check_xlsx_literal_stream_packing(
                             continue
 
                         if need_mid_page_overflow_from is not None:
-                            # Construct synthetic stream list preserving exact total, exact over_g, exact last_sheet load, and exact shared load!
-                            # Note `tot_a` is `45 + prev_sheets_total` and `og_a` is `mandatory_over_grace + prev_sheets_og`.
-                            # Using a helper directly on `(tot_archive, og_archive, s_load, sh_stream_bytes)`:
-                            # Build exact stream representation `[tot_a - og_a_prev_placeholder]`? Even better: compute residual directly!
-                            rem_last_single = eff_single_cap - s_load
-                            rem_last_total = total_cap_raw - tot_archive
-                            if og_archive == 0:
-                                rem_last_ratio = max(grace, ratio_cap) - s_load
-                            elif s_load > grace:
-                                rem_last_ratio = ratio_cap - og_archive
-                            else:
-                                # s_load <= grace while other streams already have og_archive > 0: s_load can grow up to grace for free,
-                                # or past grace up to `ratio_cap - og_archive` if `ratio_cap - og_archive > grace`!
-                                rem_last_ratio = max(grace, ratio_cap - og_archive) - s_load
-                            rem_last = max(0, min(rem_last_single, rem_last_total, rem_last_ratio))
-                            cand_inline = 1 + (3 * rem_last) // 2
-
-                            # Also sharedStrings amplification in this exact state:
-                            sh_exists = sh_stream_bytes > 0
-                            sh_cur = sh_stream_bytes if sh_exists else 11
-                            tot_with_sh = tot_archive if sh_exists else (tot_archive + 11)
-                            og_with_sh = og_archive if sh_exists else (og_archive + (11 if 11 > grace else 0))
-                            cand_best = cand_inline
-                            if sh_cur <= eff_single_cap and tot_with_sh <= total_cap_raw and og_with_sh <= ratio_cap:
-                                rem_sh_single = eff_single_cap - sh_cur
-                                rem_sh_total = total_cap_raw - tot_with_sh
-                                if og_with_sh == 0:
-                                    rem_sh_ratio = max(grace, ratio_cap) - sh_cur
-                                elif sh_cur > grace:
-                                    rem_sh_ratio = ratio_cap - og_with_sh
-                                else:
-                                    rem_sh_ratio = max(grace, ratio_cap - og_with_sh) - sh_cur
-                                rem_sh = max(0, min(rem_sh_single, rem_sh_total, rem_sh_ratio))
-                                max_cells_l = min(16_384, 1 + rem_last // 15)
-                                max_ex_u8 = max((len(lit.encode("utf-8")) for lit in lit_enc_bytes), default=1)
-                                if sh_exists:
-                                    c_reuse = min(max_cells_l, 1 + rem_last // 15)
-                                    cand_best = max(cand_best, c_reuse * max_ex_u8 + (c_reuse - 1))
-                                # New <si><t>...</t></si> entry (+15 XML tag bytes in sharedStrings) + `ce * 15` cell bytes in last sheet
-                                rem_joint_tot = total_cap_raw - tot_with_sh
-                                under_slack = (0 if s_load > grace else (grace - s_load)) + (0 if sh_cur > grace else (grace - sh_cur))
-                                rem_joint_rat = (ratio_cap - og_with_sh + under_slack) if (og_with_sh > 0 or ratio_cap < 2 * grace) else (2 * grace)
-                                rem_joint = min(rem_joint_tot, rem_joint_rat if ratio_cap > 0 or grace > 0 else 0)
-                                if og_with_sh == 0 and ratio_cap >= grace:
-                                    rem_joint = min(rem_joint_tot, ratio_cap + under_slack)
-                                max_ce = min(max_cells_l - 1, max(-1, (min(rem_last, rem_joint - 16)) // 15))
-                                if max_ce >= 0:
-                                    cands_ce = {0, max_ce}
-                                    mid_ce = max(0, min(max_ce, (rem_joint - 30) // 30))
-                                    for dce in (-1, 0, 1):
-                                        if 0 <= mid_ce + dce <= max_ce:
-                                            cands_ce.add(mid_ce + dce)
-                                    for ce in cands_ce:
-                                        # Verify exact post-addition total & over-grace ratio for `s_new = s_load + 15*ce`, `sh_new <= sh_cur + 15 + si_xml`
-                                        s_new = s_load + 15 * ce
-                                        og_base_others = og_with_sh - (s_load if s_load > grace else 0) - (sh_cur if sh_cur > grace else 0)
-                                        s_new_og = s_new if s_new > grace else 0
-                                        if og_base_others + s_new_og > ratio_cap:
-                                            continue
-                                        max_sh_new_by_tot = total_cap_raw - (tot_with_sh - sh_cur + 15 * ce)
-                                        rem_rat_for_sh = ratio_cap - (og_base_others + s_new_og)
-                                        max_sh_new_by_rat = rem_rat_for_sh if rem_rat_for_sh > grace else grace
-                                        max_sh_new = min(eff_single_cap, max_sh_new_by_tot, max_sh_new_by_rat)
-                                        si_xml = max_sh_new - sh_cur - 15
-                                        if si_xml >= 1:
-                                            si_u8 = max(1, (3 * si_xml) // 2)
-                                            ct = 1 + ce
-                                            cand_best = max(cand_best, ct * si_u8 + (ct - 1))
+                            actual_max_sh_u8 = (mu_a if mu_a >= mu_o else mu_o) if sh_stream_bytes > 0 else (1 if has_any_1byte_lit else 0)
+                            cand_best = exact_max_cand_row_from_state(
+                                s_load=s_load,
+                                sh_stream_bytes=sh_stream_bytes,
+                                tot_archive=tot_archive,
+                                og_archive=og_archive,
+                                max_shared_lit_utf8=actual_max_sh_u8,
+                            )
                             if cand_best < need_mid_page_overflow_from:
                                 continue
                             if cand_best > max_cand_found:
@@ -2413,7 +2507,7 @@ def _check_xlsx_literal_stream_packing(
         return False, 0, -1
 
     if not multi_sheet_lits:
-        ok_single, min_tot_single, max_cand_single = evaluate_leaf_multi_assignment({sp: 0 for sp in sheet_order}, 0)
+        ok_single, min_tot_single, max_cand_single = evaluate_leaf_multi_assignment({sp: 0 for sp in sheet_order}, 0, 0)
         require(
             ok_single,
             f"{stem}: no XLSX literal placement satisfies joint stream ({eff_single_cap}), total ({total_cap_raw}), ratio ({ratio_cap}), and truncation constraints",
@@ -2427,9 +2521,6 @@ def _check_xlsx_literal_stream_packing(
         key=lambda l: (-sum(inline_cost_by_sheet[sp][l] for sp in sheets_of_lit[l]), -lit_enc_bytes[l], l),
     )
     n_multi = len(multi_sorted)
-    # Suffix minimum aggregate literal bytes for admissible total-bytes pruning:
-    # Each multi-sheet literal `l` contributes at least `lit_enc_bytes[l]` to total archive bytes (since `len(sps) >= 2` and `m >= 2` ->
-    # inline total `sum(cnt)*(m-1) >= 2*(m-1) >= m = shared_w`!).
     suffix_min_multi_tot = [0] * (n_multi + 1)
     for idx in range(n_multi - 1, -1, -1):
         l_cur = multi_sorted[idx]
@@ -2440,7 +2531,7 @@ def _check_xlsx_literal_stream_packing(
         suffix_min_multi_tot[idx] = suffix_min_multi_tot[idx + 1] + min_l_tot
     min_single_tot_all = sum(
         min(
-            frontier_by_sheet[sp][0] + min((u - v for u, v in frontier_by_sheet[sp][1]), default=0),
+            frontier_by_sheet[sp][0] + min((u - v for u, v, _ in frontier_by_sheet[sp][1]), default=0),
             frontier_by_sheet[sp][0],
         )
         for sp in sheet_order
@@ -2453,13 +2544,10 @@ def _check_xlsx_literal_stream_packing(
     best_min_tot = total_cap_raw + 1
     best_max_cand = -1
 
-    # Stack entries: `(idx, phase, shared_used_multi)`
-    #   phase 0: entering node `idx`
-    #   phase 1: finished Branch 1 (`Shared`), now try Branch 2 (`Inline` on `sheets_of_lit[lit]`) if valid
-    #   phase 2: undo Branch 2 (`Inline`) on `used_inline_curr` and pop
-    stack: list[tuple[int, int, int]] = [(0, 0, 0)]
+    # Stack entries: `(idx, phase, shared_used_multi, max_multi_shared_utf8)`
+    stack: list[tuple[int, int, int, int]] = [(0, 0, 0, 0)]
     while stack:
-        idx, phase, sh_multi = stack.pop()
+        idx, phase, sh_multi, mu_multi = stack.pop()
         if phase == 2:
             lit = multi_sorted[idx]
             for sp in sheets_of_lit[lit]:
@@ -2487,31 +2575,31 @@ def _check_xlsx_literal_stream_packing(
                 continue
 
             if idx == n_multi:
-                ok_leaf, leaf_tot, leaf_cand = evaluate_leaf_multi_assignment(used_inline_curr, sh_multi)
+                ok_leaf, leaf_tot, leaf_cand = evaluate_leaf_multi_assignment(used_inline_curr, sh_multi, mu_multi)
                 if ok_leaf:
                     found_feasible = True
                     best_min_tot = min(best_min_tot, leaf_tot)
                     best_max_cand = max(best_max_cand, leaf_cand)
-                    # Stop as soon as a valid joint placement is confirmed!
                     break
                 continue
 
             lit = multi_sorted[idx]
             sh_w = lit_enc_bytes[lit]
+            lit_u8 = lit_utf8_len[lit]
             sps = sheets_of_lit[lit]
             can_share = (sh_multi + sh_w + total_base_single_min) <= rem_shared_after_forced
             can_inline_all = all(used_inline_curr[sp] + inline_cost_by_sheet[sp][lit] <= rem_by_sheet[sp] for sp in sps)
 
             if can_inline_all:
-                stack.append((idx, 1, sh_multi))
+                stack.append((idx, 1, sh_multi, mu_multi))
             if can_share:
-                stack.append((idx + 1, 0, sh_multi + sh_w))
+                stack.append((idx + 1, 0, sh_multi + sh_w, mu_multi if mu_multi >= lit_u8 else lit_u8))
         elif phase == 1:
             lit = multi_sorted[idx]
             for sp in sheets_of_lit[lit]:
                 used_inline_curr[sp] += inline_cost_by_sheet[sp][lit]
-            stack.append((idx, 2, sh_multi))
-            stack.append((idx + 1, 0, sh_multi))
+            stack.append((idx, 2, sh_multi, mu_multi))
+            stack.append((idx + 1, 0, sh_multi, mu_multi))
 
     require(
         found_feasible,
@@ -5281,9 +5369,10 @@ def main() -> None:
         expected_substr="impossible limit_truncated claim",
     )
 
-    # XLSX mid-page truncation with max_archive_entries=4 (forbidding sharedStrings.xml!) and max_decoded_stream_bytes=100:
-    # Without sharedStrings, sheet1.xml (already using 15 + 22 + 30 = 67 bytes for 1 admitted 'A' row + 1 rejected row frame)
-    # has only 33 residual inline bytes (<= 50 UTF-8 bytes), so it CANNOT claim 16384x sharedStrings amplification to exceed max_output_bytes=5000!
+    # XLSX mid-page truncation sparse-column vs no-sharedStrings controls:
+    # 1) Valid sparse-column truncation positive control: 1 admitted 'A' row under max_archive_entries=4 (no sharedStrings) and
+    #    max_decoded_stream_bytes=1000 can emit a sparse second row `<row r="2"><c r="XFD2"><v>0</v></c></row>` (16,383 tabs + 1 scalar =
+    #    16,384 UTF-8 bytes from ~201 worksheet bytes), legitimately triggering `limit_truncated` at `max_output_bytes=5000`!
     xlsx_noshared_trunc_doc: dict[str, object] = {
         "capabilities": ["contract: docprims-extraction/v0"],
         "quality": {"status": "partial", "reasons": ["limit_truncated"]},
@@ -5301,17 +5390,84 @@ def main() -> None:
     }
     xlsx_noshared_trunc_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
     xlsx_noshared_trunc_rec["quality"] = copy.deepcopy(xlsx_noshared_trunc_doc["quality"])
-    xlsx_noshared_trunc_lim = copy.deepcopy(def_lim)
-    xlsx_noshared_trunc_lim["output_overflow"] = "truncate_partial"
-    xlsx_noshared_trunc_lim["budgets"]["max_archive_entries"] = 4  # type: ignore[index]
-    xlsx_noshared_trunc_lim["budgets"]["max_decoded_stream_bytes"] = 100  # type: ignore[index]
-    xlsx_noshared_trunc_lim["budgets"]["max_output_bytes"] = 5000  # type: ignore[index]
+    xlsx_sparse_trunc_ok_lim = copy.deepcopy(def_lim)
+    xlsx_sparse_trunc_ok_lim["output_overflow"] = "truncate_partial"
+    xlsx_sparse_trunc_ok_lim["budgets"]["max_archive_entries"] = 4  # type: ignore[index]
+    xlsx_sparse_trunc_ok_lim["budgets"]["max_decoded_stream_bytes"] = 1000  # type: ignore[index]
+    xlsx_sparse_trunc_ok_lim["budgets"]["max_output_bytes"] = 5000  # type: ignore[index]
+    check_ok_bundle_semantics("xlsx-noshared-sparse-xfd-trunc-ok", xlsx_noshared_trunc_rec, xlsx_noshared_trunc_doc, xlsx_sparse_trunc_ok_lim)
+
+    # 2) Above sparse ceiling (`> 16,383 + inline residual` = `16,434` bytes at `stream=100, entries=4`), no-sharedStrings XLSX
+    #    still rejects fake shared-string row amplification (`max_output_bytes=20000`)!
+    xlsx_noshared_trunc_bad_lim = copy.deepcopy(xlsx_sparse_trunc_ok_lim)
+    xlsx_noshared_trunc_bad_lim["budgets"]["max_decoded_stream_bytes"] = 100  # type: ignore[index]
+    xlsx_noshared_trunc_bad_lim["budgets"]["max_output_bytes"] = 20_000  # type: ignore[index]
     assert_semantic_failure(
         lambda: check_ok_bundle_semantics(
-            "xlsx-noshared-entries4-impossible-amp-trunc-bad", xlsx_noshared_trunc_rec, xlsx_noshared_trunc_doc, xlsx_noshared_trunc_lim
+            "xlsx-noshared-entries4-impossible-amp-trunc-bad", xlsx_noshared_trunc_rec, xlsx_noshared_trunc_doc, xlsx_noshared_trunc_bad_lim
         ),
-        "XLSX with max_archive_entries=4 (no sharedStrings) and stream=100 cannot use shared-string amplification to exceed max_output_bytes=5000",
+        "XLSX with max_archive_entries=4 (no sharedStrings) and stream=100 cannot exceed sparse+inline ceiling (16434) to trigger max_output_bytes=20000",
         expected_substr="impossible limit_truncated claim",
+    )
+
+    # 3) Below-grace starting-state positive-grace joint ratio control: 1 admitted 'A', entries=5, stream=100000, grace=1000,
+    #    ratio=1, input_bytes=100022 (ratio_cap=100000), max_output_bytes=500000001 -> worksheet + sharedStrings cannot BOTH grow
+    #    to ~100KB when ratio_cap=100000 (their combined post-growth over-grace load is bounded by 100000, capping any candidate
+    #    below ~261M UTF-8 bytes < 500000001)!
+    xlsx_below_grace_rec = copy.deepcopy(xlsx_noshared_trunc_rec)
+    xlsx_below_grace_rec["input_bytes"] = 100_022
+    xlsx_below_grace_lim = copy.deepcopy(def_lim)
+    xlsx_below_grace_lim["output_overflow"] = "truncate_partial"
+    xlsx_below_grace_lim["budgets"]["max_archive_entries"] = 5  # type: ignore[index]
+    xlsx_below_grace_lim["budgets"]["max_decoded_stream_bytes"] = 100_000  # type: ignore[index]
+    xlsx_below_grace_lim["budgets"]["decompression_ratio_grace_bytes"] = 1000  # type: ignore[index]
+    xlsx_below_grace_lim["budgets"]["max_decompression_ratio"] = 1  # type: ignore[index]
+    xlsx_below_grace_lim["budgets"]["max_output_bytes"] = 500_000_001  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "xlsx-below-grace-post-growth-joint-ratio-bad", xlsx_below_grace_rec, xlsx_noshared_trunc_doc, xlsx_below_grace_lim
+        ),
+        "below-grace starting XLSX streams cannot both grow past grace=1000 to violate post-growth ratio_cap=100000 and exceed 500M output bytes",
+        expected_substr="impossible limit_truncated claim",
+    )
+
+    # 4) Actual shared-literal membership control: cells `[B*70000, B*70000, A*80000]` with entries=5, stream=100000,
+    #    input_bytes=1000000, max_output_bytes=100220002 under truncate_partial -> `B*70000` (repeated twice -> 139,998 inline bytes > 100KB)
+    #    is FORCED into `sharedStrings.xml`, leaving `< 30KB` in `sharedStrings` so `A*80000` MUST be inline on `sheet1.xml` (leaving
+    #    `< 20KB` on `sheet1`, `<= 1,330` cells reusing `B*70000`, `<= ~93.1M` candidate bytes < `100,000,000` needed)!
+    b70k = "B" * 70_000
+    a80k = "A" * 80_000
+    mem_cells = [b70k, b70k, a80k]
+    mem_text = "\t".join(mem_cells)
+    xlsx_mem_trunc_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": mem_text,
+        "blocks": [
+            {
+                "id": "b0",
+                "kind": "xlsx:row",
+                "text": mem_text,
+                "cells": mem_cells,
+                "doc_text_range": {"start_byte": 0, "end_byte": len(mem_text)},
+                "loc": {"kind": "xlsx:locator", "part": "xl/worksheets/sheet1.xml", "sheet_index": 0, "sheet_name": "S1", "row_1based": 1},
+            }
+        ],
+    }
+    xlsx_mem_trunc_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    xlsx_mem_trunc_rec["input_bytes"] = 1_000_000
+    xlsx_mem_trunc_rec["quality"] = copy.deepcopy(xlsx_mem_trunc_doc["quality"])
+    xlsx_mem_trunc_lim = copy.deepcopy(def_lim)
+    xlsx_mem_trunc_lim["output_overflow"] = "truncate_partial"
+    xlsx_mem_trunc_lim["budgets"]["max_archive_entries"] = 5  # type: ignore[index]
+    xlsx_mem_trunc_lim["budgets"]["max_decoded_stream_bytes"] = 100_000  # type: ignore[index]
+    xlsx_mem_trunc_lim["budgets"]["max_output_bytes"] = 100_220_002  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "xlsx-inline-only-literal-cannot-reuse-as-shared-bad", xlsx_mem_trunc_rec, xlsx_mem_trunc_doc, xlsx_mem_trunc_lim
+        ),
+        "inline-only 80KB literal cannot be reused as an uncharged sharedString when sharedStrings holds 70KB out of 100KB",
+        expected_substr="no XLSX literal placement satisfies joint",
     )
 
     # Complete Markdown and HTML source-derived input_bytes lower bounds (validate schema + positive baseline first, then assert byte-floor rejection!)
