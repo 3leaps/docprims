@@ -8,6 +8,7 @@ import copy
 import hashlib
 import heapq
 import json
+from html.parser import HTMLParser
 import os
 from pathlib import Path
 import re
@@ -781,6 +782,137 @@ def check_xml_depth_1based(xml_text: str, max_object_depth: int) -> int:
     return max_seen
 
 
+HTML_CANDIDATE_BLOCK_KINDS: dict[str, str] = {
+    "h1": "html:heading",
+    "h2": "html:heading",
+    "h3": "html:heading",
+    "h4": "html:heading",
+    "h5": "html:heading",
+    "h6": "html:heading",
+    "p": "html:paragraph",
+    "li": "html:list_item",
+    "pre": "html:code",
+    "blockquote": "html:blockquote",
+}
+HTML_EXCLUDED_TAGS = frozenset({"script", "style", "noscript", "template"})
+HTML_VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
+
+
+def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
+    """Reference disjoint streaming HTML leaf constructor matching docs/spec/text-assembly-v0.md §2.2:
+    - Replaces U+0000 with U+FFFD and normalizes CRLF/CR to LF.
+    - Skips excluded subtrees (<script>, <style>, <noscript>, <template>).
+    - Every text node and <br> belongs exclusively to its innermost open B_html ancestor (flushing any outer B_html
+      ancestor on inner B_html start and resuming outer accumulation after inner B_html closes, except inside <pre>
+      where descendant tags other than <br> and excluded subtrees remain inline)."""
+    preprocessed = raw_html.replace("\x00", "\ufffd").replace("\r\n", "\n").replace("\r", "\n")
+
+    # Determine whether a <body> element exists
+    has_body = "<body" in preprocessed.lower()
+
+    class _DisjointHTMLBuilder(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self.in_body = not has_body
+            self.excluded_depth = 0
+            self.pre_depth = 0
+            # Stack of `[tag, kind, buffer_str]`
+            self.b_stack: list[list[object]] = []
+            self.leaves: list[tuple[str, str]] = []
+
+        def _flush_top(self) -> None:
+            if not self.b_stack:
+                return
+            top = self.b_stack[-1]
+            kind = str(top[1])
+            buf = filter_hygiene(str(top[2]))
+            top[2] = ""
+            if kind == "html:code":
+                cleaned = buf.strip("\n").rstrip(" \t")
+                if cleaned.strip(TRIM_WS) != "":
+                    self.leaves.append((kind, cleaned))
+            else:
+                cleaned = buf.strip(TRIM_WS)
+                if cleaned != "":
+                    self.leaves.append((kind, cleaned))
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t == "body" and has_body:
+                self.in_body = True
+                return
+            if not self.in_body:
+                return
+            if self.excluded_depth > 0 or t in HTML_EXCLUDED_TAGS:
+                if t not in HTML_VOID_TAGS:
+                    self.excluded_depth += 1
+                return
+            if t == "br":
+                if self.b_stack:
+                    cur = str(self.b_stack[-1][2])
+                    if not cur.endswith("\n"):
+                        self.b_stack[-1][2] = cur + "\n"
+                return
+            if self.pre_depth > 0:
+                if t == "pre":
+                    self.pre_depth += 1
+                return
+            if t in HTML_CANDIDATE_BLOCK_KINDS:
+                # Flush outer open B_html buffer before entering nested B_html element!
+                if self.b_stack:
+                    self._flush_top()
+                self.b_stack.append([t, HTML_CANDIDATE_BLOCK_KINDS[t], ""])
+                if t == "pre":
+                    self.pre_depth = 1
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if not self.in_body:
+                return
+            if self.excluded_depth > 0:
+                if t not in HTML_VOID_TAGS:
+                    self.excluded_depth -= 1
+                return
+            if t == "body" and has_body:
+                while self.b_stack:
+                    self._flush_top()
+                    self.b_stack.pop()
+                self.in_body = False
+                return
+            if self.pre_depth > 0:
+                if t == "pre":
+                    self.pre_depth -= 1
+                    if self.pre_depth == 0 and self.b_stack and self.b_stack[-1][0] == "pre":
+                        self._flush_top()
+                        self.b_stack.pop()
+                return
+            if t in HTML_CANDIDATE_BLOCK_KINDS and self.b_stack and self.b_stack[-1][0] == t:
+                self._flush_top()
+                self.b_stack.pop()
+
+        def handle_data(self, data: str) -> None:
+            if not self.in_body or self.excluded_depth > 0 or not self.b_stack:
+                return
+            top = self.b_stack[-1]
+            cur = str(top[2])
+            if top[1] == "html:code":
+                top[2] = cur + data
+            else:
+                trimmed = data.strip(TRIM_WS)
+                if trimmed != "":
+                    if cur != "" and not cur.endswith("\n") and not cur.endswith(" "):
+                        cur += " "
+                    top[2] = cur + trimmed
+
+    builder = _DisjointHTMLBuilder()
+    builder.feed(preprocessed)
+    builder.close()
+    while builder.b_stack:
+        builder._flush_top()
+        builder.b_stack.pop()
+    return builder.leaves
+
+
 def simulate_pdf_pages_and_admission(
     page_streams: list[list[tuple[str, int, str]]],
     *,
@@ -1274,6 +1406,24 @@ def verify_fixed_point_geometry_vectors() -> None:
     require(
         (st_txt, st_blks, st_rsn, st_insp) == ("AB", 1, ["limit_truncated"], 2),
         "streaming non-paginated separator accounting and immediate stop failed",
+    )
+
+    # 12. Disjoint HTML nested-block leaf construction vectors (zero duplicate blockquote/list text, preserved reading order,
+    #     and NUL-replacement 3x aggregate byte-floor compatibility)
+    require(
+        extract_html_leaves_v0("<blockquote><ul><li>A</li></ul></blockquote>") == [("html:list_item", "A")],
+        "blockquote wrapping ul/li must emit single disjoint html:list_item leaf without duplicating 'A'",
+    )
+    require(
+        extract_html_leaves_v0("<ul><li>Before<ul><li>Inner</li></ul>After</li></ul>")
+        == [("html:list_item", "Before"), ("html:list_item", "Inner"), ("html:list_item", "After")],
+        "nested ul/li inside li must flush 'Before' prior to 'Inner' and emit 'After' in document order",
+    )
+    nul_100_html = "<blockquote><ul><li>" + ("\x00" * 100) + "</li></ul></blockquote>"
+    nul_100_leaves = extract_html_leaves_v0(nul_100_html)
+    require(
+        nul_100_leaves == [("html:list_item", "\ufffd" * 100)] and len(nul_100_html.encode("utf-8")) == 143,
+        "143-byte blockquote/ul/li with 100 NULs must emit one 300-byte U+FFFD leaf",
     )
 
 
@@ -2645,6 +2795,55 @@ VALID_FORMAT_FAMILIES: dict[str, set[str]] = {
 }
 
 
+GO_V02_IMPLEMENTED_FORMATS = frozenset({"pdf", "docx", "xlsx", "pptx", "xml"})
+RUST_V02_IMPLEMENTED_FORMATS = frozenset({"pdf", "docx", "xlsx", "pptx", "xml", "markdown", "html"})
+
+
+def check_engine_tree_format_dispatch(
+    stem: str,
+    rec: dict[str, object],
+    *,
+    fmt_kind: str,
+    outcome: str,
+    refusal_code: str | None = None,
+) -> None:
+    """Enforce ADR-0007 and text-assembly-v0.md §2.2 / §5.6 tree-capability dispatch rules:
+    - In `0.2.x` (`version.startswith("0.2.")`):
+      * Go (`tree == "go"`) unconditionally compiles `{pdf, docx, xlsx, pptx, xml}` (no Cargo feature flags to disable them)
+        and leaves `{markdown, html}` unimplemented in tree (`format_not_implemented_in_tree`, after Phase-1 `max_input_bytes`).
+      * Rust (`tree == "rust"`) implements all 7 formats `{pdf, docx, xlsx, pptx, xml, markdown, html}` behind Cargo features
+        (`pdf`, `ooxml`, `text` — so `format_disabled` is valid when a feature is disabled, whereas `format_not_implemented_in_tree`
+        is never valid on Rust `0.2.x`)."""
+    eng: dict[str, object] = rec["engine"]  # type: ignore[assignment]
+    tree = str(eng.get("tree", ""))
+    ver = str(eng.get("version", ""))
+    if not ver.startswith("0.2."):
+        return
+    if tree == "go":
+        if outcome == "ok":
+            require(
+                fmt_kind in GO_V02_IMPLEMENTED_FORMATS,
+                f"{stem}: Go engine v{ver} does not implement {fmt_kind!r} (must refuse format_not_implemented_in_tree)",
+            )
+        else:
+            if fmt_kind in ("markdown", "html"):
+                require(
+                    refusal_code in ("max_input_bytes", "format_not_implemented_in_tree"),
+                    f"{stem}: Go engine v{ver} refusal on unimplemented {fmt_kind!r} must be max_input_bytes or format_not_implemented_in_tree, got {refusal_code!r}",
+                )
+            elif fmt_kind in GO_V02_IMPLEMENTED_FORMATS:
+                require(
+                    refusal_code not in ("format_not_implemented_in_tree", "format_disabled"),
+                    f"{stem}: Go engine v{ver} unconditionally implements {fmt_kind!r} and cannot refuse with {refusal_code!r}",
+                )
+    elif tree == "rust":
+        if outcome == "refused" and fmt_kind in RUST_V02_IMPLEMENTED_FORMATS:
+            require(
+                refusal_code != "format_not_implemented_in_tree",
+                f"{stem}: Rust engine v{ver} implements {fmt_kind!r} (use format_disabled when a Cargo feature is disabled, never format_not_implemented_in_tree)",
+            )
+
+
 def check_format_descriptor(stem: str, fmt: dict[str, object], *, allow_unknown: bool) -> tuple[str, str]:
     fam = str(fmt.get("family", ""))
     knd = str(fmt.get("kind", ""))
@@ -2666,6 +2865,7 @@ def check_ok_bundle_semantics(
 ) -> None:
     require(rec.get("outcome") == "ok" and "refusal" not in rec, f"{stem}: bad ok receipt envelope")
     fmt_family, fmt_kind = check_format_descriptor(stem, rec["format"], allow_unknown=False)  # type: ignore[arg-type]
+    check_engine_tree_format_dispatch(stem, rec, fmt_kind=fmt_kind, outcome="ok")
     posture: dict[str, object] = rec["security_posture"]  # type: ignore[assignment]
     if posture.get("state") == "unencrypted":
         require(set(posture.keys()) == {"state"}, f"{stem}: extra fields on unencrypted posture")
@@ -3176,6 +3376,7 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
     fmt: dict[str, object] = rec["format"]  # type: ignore[assignment]
     fmt_family = str(fmt["family"])
     fmt_kind = str(fmt["kind"])
+    check_engine_tree_format_dispatch(stem, rec, fmt_kind=fmt_kind, outcome="refused", refusal_code=code)
 
     if fmt_family == "unknown":
         require(
@@ -5525,6 +5726,7 @@ def main() -> None:
             ],
         }
         txt_baseline_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+        txt_baseline_rec["engine"] = {"name": "docprims", "tree": "rust", "version": "0.2.0"}
         txt_baseline_rec["format"] = {"family": "text", "kind": txt_fmt}
         txt_baseline_rec["input_bytes"] = 1000
         check_ok_bundle_semantics(f"{txt_fmt}-1000chars-1000bytes-ok", txt_baseline_rec, txt_1000_doc, def_lim)
@@ -5566,9 +5768,19 @@ def main() -> None:
             ],
         }
         code_rec_ok: dict[str, object] = copy.deepcopy(ex6_rec_full)
+        code_rec_ok["engine"] = {"name": "docprims", "tree": "rust", "version": "0.2.0"}
         code_rec_ok["format"] = {"family": "text", "kind": c_fmt}
         code_rec_ok["input_bytes"] = 200
         check_ok_bundle_semantics(f"{c_fmt}-indented-code-ok", code_rec_ok, code_doc_ok, def_lim)
+
+        # Go v0.2.0 tree capability negative control: Go does not implement markdown or html in v0.2.0
+        bad_go_txt_ok_rec = copy.deepcopy(code_rec_ok)
+        bad_go_txt_ok_rec["engine"] = {"name": "docprims", "tree": "go", "version": "0.2.0"}
+        assert_semantic_failure(
+            lambda r=bad_go_txt_ok_rec, d=code_doc_ok: check_ok_bundle_semantics(f"go-v02-{c_fmt}-ok-bad", r, d, def_lim),
+            f"Go v0.2.0 outcome='ok' on {c_fmt} rejected",
+            expected_substr="does not implement",
+        )
 
         bad_loc_idx_doc = copy.deepcopy(code_doc_ok)
         bad_loc_idx_doc["blocks"][1]["loc"]["index"] = 5  # type: ignore[index]
@@ -5587,6 +5799,73 @@ def main() -> None:
             lambda r=code_rec_ok, d=bad_trailing_ws_code_doc: check_ok_bundle_semantics(f"{c_fmt}-trailing-ws-code-bad", r, d, def_lim),
             f"{c_fmt} {c_kind} with trailing spaces rejected",
             expected_substr="trailing whitespace",
+        )
+
+    # Disjoint HTML source-derived 143-byte 100-NUL blockquote/ul/li positive bundle control + v0.2.0 tree-dispatch refusal matrix controls
+    nul_html_src = "<blockquote><ul><li>" + ("\x00" * 100) + "</li></ul></blockquote>"
+    nul_html_extracted = extract_html_leaves_v0(nul_html_src)
+    nul_leaf_txt = nul_html_extracted[0][1]
+    nul_html_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": nul_leaf_txt,
+        "blocks": [
+            {
+                "id": "b0",
+                "kind": nul_html_extracted[0][0],
+                "text": nul_leaf_txt,
+                "doc_text_range": {"start_byte": 0, "end_byte": len(nul_leaf_txt.encode("utf-8"))},
+                "loc": {"kind": "html:locator", "index": 0},
+            }
+        ],
+    }
+    nul_html_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    nul_html_rec["engine"] = {"name": "docprims", "tree": "rust", "version": "0.2.0"}
+    nul_html_rec["format"] = {"family": "text", "kind": "html"}
+    nul_html_rec["input_bytes"] = len(nul_html_src.encode("utf-8"))  # 143 bytes -> 1 disjoint 300-byte leaf passes 3x floor!
+    check_ok_bundle_semantics("html-143byte-100nul-disjoint-ok", nul_html_rec, nul_html_doc, def_lim)
+
+    # Tree-capability refusal matrix controls (ADR-0007 v0.2.0: Phase-1 max_input_bytes precedence preserved on Go markdown/html!)
+    go_md_not_impl_ok = copy.deepcopy(ex4_rec)
+    go_md_not_impl_ok["engine"] = {"name": "docprims", "tree": "go", "version": "0.2.0"}
+    go_md_not_impl_ok["format"] = {"family": "text", "kind": "markdown"}
+    go_md_not_impl_ok["input_bytes"] = 512
+    go_md_not_impl_ok["refusal"] = {"kind": "unsupported", "code": "format_not_implemented_in_tree"}
+    go_md_not_impl_ok["security_posture"] = {"state": "uninspected"}
+    check_refused_bundle_semantics("go-v02-md-not-impl-ok", go_md_not_impl_ok, ex4_lim)
+
+    go_md_phase1_ok = copy.deepcopy(go_md_not_impl_ok)
+    go_md_phase1_ok["input_bytes"] = 2048
+    go_md_phase1_ok["refusal"] = {"kind": "limit_exceeded", "code": "max_input_bytes", "budget": 1024}
+    check_refused_bundle_semantics("go-v02-md-phase1-max-input-ok", go_md_phase1_ok, ex4_lim)
+
+    go_md_phase1_bypass_bad = copy.deepcopy(go_md_not_impl_ok)
+    go_md_phase1_bypass_bad["input_bytes"] = 2048
+    assert_semantic_failure(
+        lambda: check_refused_bundle_semantics("go-v02-md-phase1-bypass-bad", go_md_phase1_bypass_bad, ex4_lim),
+        "Go v0.2.0 format_not_implemented_in_tree must not bypass Phase-1 max_input_bytes",
+        expected_substr="violates Phase-1 max_input_bytes precedence",
+    )
+
+    for bad_tree, bad_fmt_k, bad_code, substr in (
+        ("go", "markdown", "format_disabled", "must be max_input_bytes or format_not_implemented_in_tree"),
+        ("go", "html", "invalid_utf8", "must be max_input_bytes or format_not_implemented_in_tree"),
+        ("go", "xml", "format_disabled", "unconditionally implements 'xml'"),
+        ("go", "xml", "format_not_implemented_in_tree", "unconditionally implements 'xml'"),
+        ("rust", "xml", "format_not_implemented_in_tree", "Rust engine v0.2.0 implements 'xml'"),
+        ("rust", "markdown", "format_not_implemented_in_tree", "Rust engine v0.2.0 implements 'markdown'"),
+    ):
+        bad_disp_rec = copy.deepcopy(go_md_not_impl_ok)
+        bad_disp_rec["engine"] = {"name": "docprims", "tree": bad_tree, "version": "0.2.0"}
+        bad_disp_rec["format"] = {"family": "text", "kind": bad_fmt_k}
+        bad_disp_rec["refusal"] = {
+            "kind": "malformed" if bad_code == "invalid_utf8" else "unsupported",
+            "code": bad_code,
+        }
+        assert_semantic_failure(
+            lambda r=bad_disp_rec: check_refused_bundle_semantics("tree-dispatch-bad", r, ex4_lim),
+            f"{bad_tree} v0.2.0 {bad_fmt_k} refusal {bad_code} rejected",
+            expected_substr=substr,
         )
 
     # Positive XLSX truncation edge controls:
