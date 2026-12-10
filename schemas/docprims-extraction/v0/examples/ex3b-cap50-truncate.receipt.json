@@ -1,0 +1,35 @@
+{
+  "capabilities": [
+    "contract: docprims-extraction/v0"
+  ],
+  "input_sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+  "input_bytes": 4096,
+  "format": {
+    "family": "pdf",
+    "kind": "pdf",
+    "container_version": "1.7"
+  },
+  "engine": {
+    "name": "docprims",
+    "tree": "go",
+    "version": "0.2.0"
+  },
+  "text_assembly_profile": "docprims-text-assembly/v0",
+  "limits_profile": {
+    "profile_id": "docprims:test-cap50-truncate",
+    "revision": 1,
+    "effective_limits_jcs_sha256": "sha256:d0b085fde1601c0ef64494fb42209ffa579f0e31458cb27da0753c7e0e8fe2c6"
+  },
+  "security_posture": {
+    "encrypted": false
+  },
+  "sensitivity": "unknown",
+  "outcome": "ok",
+  "document_jcs_sha256": "sha256:2563baa1ac678e877d717cc845122a1b5afabddf18df2527491f312fc4428149",
+  "quality": {
+    "status": "partial",
+    "reasons": [
+      "limit_truncated"
+    ]
+  }
+}

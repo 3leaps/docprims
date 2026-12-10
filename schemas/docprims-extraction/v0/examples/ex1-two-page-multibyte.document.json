@@ -1,0 +1,139 @@
+{
+  "capabilities": [
+    "contract: docprims-extraction/v0"
+  ],
+  "quality": {
+    "status": "complete",
+    "reasons": []
+  },
+  "text": "Résumé — Étude α\nCoût: 45 € · 東京\nNote ﬁnale: café",
+  "pages": [
+    {
+      "page": 1,
+      "width_mpt": 612000,
+      "height_mpt": 792000,
+      "rotation_deg": 0,
+      "line_count": 2,
+      "utf8_bytes": 45,
+      "scalar_count": 31,
+      "image_count": 0,
+      "unmapped_glyph_count": 0
+    },
+    {
+      "page": 2,
+      "width_mpt": 612000,
+      "height_mpt": 792000,
+      "rotation_deg": 0,
+      "line_count": 1,
+      "utf8_bytes": 19,
+      "scalar_count": 16,
+      "image_count": 1,
+      "unmapped_glyph_count": 0
+    }
+  ],
+  "blocks": [
+    {
+      "id": "p1",
+      "kind": "pdf:page",
+      "doc_text_range": {
+        "start_byte": 0,
+        "end_byte": 46
+      },
+      "children": [
+        "b0",
+        "b1"
+      ],
+      "loc": {
+        "kind": "pdf:locator",
+        "page": 1,
+        "bbox_mpt": [
+          72000,
+          72000,
+          310500,
+          108000
+        ]
+      }
+    },
+    {
+      "id": "b0",
+      "kind": "pdf:line",
+      "parent": "p1",
+      "text": "Résumé — Étude α",
+      "doc_text_range": {
+        "start_byte": 0,
+        "end_byte": 22
+      },
+      "loc": {
+        "kind": "pdf:locator",
+        "page": 1,
+        "bbox_mpt": [
+          72000,
+          72000,
+          264000,
+          86000
+        ]
+      }
+    },
+    {
+      "id": "b1",
+      "kind": "pdf:line",
+      "parent": "p1",
+      "text": "Coût: 45 € · 東京",
+      "doc_text_range": {
+        "start_byte": 23,
+        "end_byte": 46
+      },
+      "loc": {
+        "kind": "pdf:locator",
+        "page": 1,
+        "bbox_mpt": [
+          72000,
+          96000,
+          310500,
+          108000
+        ]
+      }
+    },
+    {
+      "id": "p2",
+      "kind": "pdf:page",
+      "doc_text_range": {
+        "start_byte": 47,
+        "end_byte": 66
+      },
+      "children": [
+        "b2"
+      ],
+      "loc": {
+        "kind": "pdf:locator",
+        "page": 2,
+        "bbox_mpt": [
+          72000,
+          72000,
+          240000,
+          84000
+        ]
+      }
+    },
+    {
+      "id": "b2",
+      "kind": "pdf:line",
+      "parent": "p2",
+      "text": "Note ﬁnale: café",
+      "doc_text_range": {
+        "start_byte": 47,
+        "end_byte": 66
+      },
+      "loc": {
+        "kind": "pdf:locator",
+        "page": 2,
+        "bbox_mpt": [
+          72000,
+          72000,
+          240000,
+          84000
+        ]
+      }
+    }
+  ]
+}

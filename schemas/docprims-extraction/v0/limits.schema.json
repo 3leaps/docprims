@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "contract:docprims-extraction/v0/limits.schema.json",
+  "title": "docprims Extraction Limits Profile",
+  "description": "Named, versioned resource-limit profile governing container, stream, object-graph, and output budgets across Go and Rust trees.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "capabilities",
+    "profile_id",
+    "revision",
+    "output_overflow",
+    "budgets"
+  ],
+  "properties": {
+    "capabilities": {
+      "$ref": "#/$defs/capabilities"
+    },
+    "profile_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9._:-]*$"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "output_overflow": {
+      "type": "string",
+      "description": "Behavior when max_output_bytes, max_blocks, or max_pages is exceeded. Structural and decompression budgets always fail closed with limit_exceeded.",
+      "enum": [
+        "refuse",
+        "truncate_partial"
+      ]
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_input_bytes",
+        "max_output_bytes",
+        "max_blocks",
+        "max_pages",
+        "max_archive_entries",
+        "max_decoded_stream_bytes",
+        "max_total_decoded_bytes",
+        "max_decompression_ratio",
+        "decompression_ratio_grace_bytes",
+        "max_objects",
+        "max_object_depth",
+        "max_xobject_depth",
+        "max_content_operators",
+        "max_recovery_scan_bytes"
+      ],
+      "properties": {
+        "max_input_bytes": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "max_output_bytes": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "max_blocks": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "max_pages": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "max_archive_entries": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "max_decoded_stream_bytes": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "max_total_decoded_bytes": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "max_decompression_ratio": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "decompression_ratio_grace_bytes": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "max_objects": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "max_object_depth": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "max_xobject_depth": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "max_content_operators": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "max_recovery_scan_bytes": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "uniqueItems": true,
+      "contains": {
+        "const": "contract: docprims-extraction/v0"
+      }
+    },
+    "non_negative_safe_int": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "positive_safe_int": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    }
+  }
+}

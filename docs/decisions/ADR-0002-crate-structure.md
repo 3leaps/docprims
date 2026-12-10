@@ -1,6 +1,6 @@
 # ADR-0002: Crate Structure
 
-> **Status**: Accepted
+> **Status**: Superseded by [ADR-0007](ADR-0007-profile-b-go-and-rust-lockstep.md)
 > **Date**: 2025-01-25
 > **Authors**: 3leaps Architecture Council
 

@@ -1,0 +1,10 @@
+{
+  "capability": "contract: docprims-extraction/v0",
+  "entry_schema": "document.schema.json",
+  "object_schemas": {
+    "limits": "limits.schema.json",
+    "receipt": "receipt.schema.json",
+    "refusal": "refusal.schema.json"
+  },
+  "status": "proposed"
+}
