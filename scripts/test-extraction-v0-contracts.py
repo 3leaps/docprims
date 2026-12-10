@@ -1741,6 +1741,44 @@ def check_coverage_profile(
     return resolved_cause
 
 
+def min_pdf_line_glyphs(line_text: str) -> int:
+    """Exact conservative minimum positioned glyphs required to assemble a pdf:line under the <= 32 scalar/glyph cap (§4.2, §4.5).
+    Tabs (U+0009) and multi-space runs are never synthesized; at most one isolated single space (flanked by non-space/non-tab
+    scalars) can be synthesized per adjacent pair among m <= k line items, so L - min(I, m - 1) <= 32 * m."""
+    n = len(line_text)
+    isolated_spaces = sum(
+        1
+        for i in range(1, n - 1)
+        if line_text[i] == " " and line_text[i - 1] not in (" ", "\t") and line_text[i + 1] not in (" ", "\t")
+    )
+    return max(1, (n - isolated_spaces + 31) // 32, (n + 33) // 33)
+
+
+def min_xml_encoded_bytes(text: str) -> int:
+    """Encoding-independent lower bound on source XML bytes (valid across UTF-8, UTF-16LE, UTF-16BE, and character entities)."""
+    return sum(1 if ord(ch) < 0x80 else (2 if ord(ch) <= 0xFFFF else 4) for ch in text)
+
+
+def _check_mid_page_truncation_feasibility(
+    stem: str,
+    *,
+    emitted_blocks: int,
+    emitted_leaves: int,
+    emitted_bytes: int,
+    new_container: int,
+    max_cand_leaf_bytes: int,
+    budgets: dict[str, int],
+) -> None:
+    require(max_cand_leaf_bytes >= 1, f"{stem}: truncation claimed but maximum feasible rejected leaf is < 1 byte")
+    sep_bytes = 0 if emitted_leaves == 0 else 1
+    blocks_needed = new_container + 1
+    can_exceed_blocks = (emitted_blocks + blocks_needed) > budgets["max_blocks"]
+    can_exceed_bytes = (emitted_bytes + sep_bytes + max_cand_leaf_bytes) > budgets["max_output_bytes"]
+    require(
+        can_exceed_blocks or can_exceed_bytes,
+        f"{stem}: impossible limit_truncated claim (blocks {emitted_blocks}+{blocks_needed} <= {budgets['max_blocks']} "
+        f"and max feasible bytes {emitted_bytes}+{sep_bytes}+{max_cand_leaf_bytes} <= {budgets['max_output_bytes']})",
+    )
 VALID_FORMAT_FAMILIES: dict[str, set[str]] = {
     "pdf": {"pdf"},
     "ooxml": {"docx", "xlsx", "pptx"},
@@ -1825,16 +1863,15 @@ def check_ok_bundle_semantics(
         check_document_invariants(doc, fmt_kind, f"{stem}.document.json", cutoff_cause=resolved_cause)
         expected_total = int(cov["claims"][0]["volume"]["expected"])  # type: ignore[index]
         leaves = [b for b in doc["blocks"] if "children" not in b]  # type: ignore[union-attr]
+        total_cand_leaves = len(leaves) + (1 if resolved_cause == "mid_page" else 0)
 
         if fmt_kind == "pdf":
             require(input_bytes >= 8, f"{stem}: valid PDF requires input_bytes >= 8, got {input_bytes}")
-            # Global /Catalog + root /Pages + globally distinct /Page indirect objects
             min_objects = 2 + expected_total
             require(
                 budgets["max_objects"] >= min_objects,
                 f"{stem}: PDF with {expected_total} enumerated pages requires max_objects >= {min_objects}, got {budgets['max_objects']}",
             )
-            # Outermost /Pages or /Page dict (depth 1) + nested /Kids or /MediaBox array (depth 2)
             require(
                 budgets["max_object_depth"] >= 2,
                 f"{stem}: valid PDF requires max_object_depth >= 2, got {budgets['max_object_depth']}",
@@ -1844,13 +1881,12 @@ def check_ok_bundle_semantics(
                 p_idx = int(lf["loc"]["page"])  # type: ignore[index]
                 leaves_by_page[p_idx].append(lf)
 
+            admitted_and_unmapped_glyphs = 0
             min_glyphs = 0
             min_ops = 0
             for idx, p in enumerate(pages, start=1):
-                emitted_line_glyphs = 0
-                for lf in leaves_by_page[idx]:
-                    ink_scalars = sum(1 for ch in str(lf["text"]) if ch not in (" ", "\t"))
-                    emitted_line_glyphs += max(1, (ink_scalars + 31) // 32)
+                emitted_line_glyphs = sum(min_pdf_line_glyphs(str(lf["text"])) for lf in leaves_by_page[idx])
+                admitted_and_unmapped_glyphs += emitted_line_glyphs + p["unmapped_glyph_count"]
                 rejected_mid_page_glyph = 1 if (resolved_cause == "mid_page" and idx == len(pages)) else 0
                 page_glyphs = emitted_line_glyphs + rejected_mid_page_glyph + p["unmapped_glyph_count"]
                 min_glyphs += page_glyphs
@@ -1867,14 +1903,41 @@ def check_ok_bundle_semantics(
                 min_ops <= budgets["max_content_operators"],
                 f"{stem}: observed content-operator lower bound ({min_ops}) > budgets.max_content_operators ({budgets['max_content_operators']})",
             )
+            if resolved_cause == "mid_page":
+                rem_glyphs = budgets["max_positioned_glyphs"] - admitted_and_unmapped_glyphs
+                max_pdf_line_bytes = 129 * rem_glyphs - 1
+                _check_mid_page_truncation_feasibility(
+                    stem,
+                    emitted_blocks=block_count,
+                    emitted_leaves=len(leaves),
+                    emitted_bytes=output_bytes,
+                    new_container=1 if pages[-1]["line_count"] == 0 else 0,
+                    max_cand_leaf_bytes=max_pdf_line_bytes,
+                    budgets=budgets,
+                )
         else:
-            # PPTX OOXML structural lower bounds
+            # PPTX OOXML structural lower bounds (UTF-8/UTF-16 safe, counting <p:pic> markup and rejected candidate paragraph)
             require(input_bytes >= 22, f"{stem}: valid PPTX ZIP requires input_bytes >= 22, got {input_bytes}")
             distinct_slides = {str(b["loc"]["part"]) for b in doc["blocks"]}  # type: ignore[union-attr, index]
             min_entries = 3 + max(len(distinct_slides), 1 if expected_total >= 1 else 0)
-            min_depth = 5 if leaves else 2
-            min_single_stream = max([15] + [15 + p["utf8_bytes"] for p in pages])
-            min_total_decoded = 3 * 15 + sum(15 + p["utf8_bytes"] for p in pages)
+            has_any_pic = any(p["image_count"] > 0 for p in pages)
+            min_depth = 5 if total_cand_leaves >= 1 else (4 if has_any_pic else 2)
+
+            leaves_by_slide: dict[int, list[dict[str, object]]] = {idx: [] for idx in range(1, len(pages) + 1)}
+            for lf in leaves:
+                s_idx = int(lf["loc"]["slide"])  # type: ignore[index]
+                leaves_by_slide[s_idx].append(lf)
+
+            slide_stream_mins: list[int] = []
+            for idx, p in enumerate(pages, start=1):
+                s_text_min = sum(min_xml_encoded_bytes(str(lf["text"])) for lf in leaves_by_slide[idx])
+                if resolved_cause == "mid_page" and idx == len(pages):
+                    s_text_min += 1
+                # Each <p:pic> element requires >= 6 XML bytes even as self-closing <pic/> under default namespace
+                slide_stream_mins.append(15 + 6 * p["image_count"] + s_text_min)
+
+            min_single_stream = max([15] + slide_stream_mins)
+            min_total_decoded = 3 * 15 + sum(slide_stream_mins)
             require(
                 budgets["max_archive_entries"] >= min_entries,
                 f"{stem}: PPTX requires max_archive_entries >= {min_entries}, got {budgets['max_archive_entries']}",
@@ -1891,17 +1954,34 @@ def check_ok_bundle_semantics(
                 budgets["max_total_decoded_bytes"] >= min_total_decoded,
                 f"{stem}: PPTX requires max_total_decoded_bytes >= {min_total_decoded}, got {budgets['max_total_decoded_bytes']}",
             )
+            if resolved_cause == "mid_page":
+                eff_stream_cap = min(
+                    budgets["max_decoded_stream_bytes"],
+                    budgets["max_total_decoded_bytes"],
+                    max(budgets["decompression_ratio_grace_bytes"], (input_bytes - 22) * budgets["max_decompression_ratio"]),
+                )
+                _check_mid_page_truncation_feasibility(
+                    stem,
+                    emitted_blocks=block_count,
+                    emitted_leaves=len(leaves),
+                    emitted_bytes=output_bytes,
+                    new_container=1 if pages[-1]["line_count"] == 0 else 0,
+                    max_cand_leaf_bytes=max(1, (3 * eff_stream_cap) // 2),
+                    budgets=budgets,
+                )
     else:
         require(cov is None, f"{stem}: non-paginated bundle unexpected coverage")
         resolved_cause = "mid_page" if "limit_truncated" in reasons else "none"
         check_document_invariants(doc, fmt_kind, f"{stem}.document.json", cutoff_cause=resolved_cause)
         leaves = [b for b in doc["blocks"] if "children" not in b]  # type: ignore[union-attr]
+        total_cand_leaves = len(leaves) + (1 if resolved_cause == "mid_page" else 0)
         sum_leaf_utf8 = sum(len(str(b["text"]).encode("utf-8")) for b in leaves)
+        sum_leaf_xml_min = sum(min_xml_encoded_bytes(str(b["text"])) for b in leaves)
 
         if fmt_kind == "docx":
             require(input_bytes >= 22, f"{stem}: valid DOCX ZIP requires input_bytes >= 22, got {input_bytes}")
-            min_doc_xml = 15 + sum_leaf_utf8
-            min_depth = 4 if leaves else 2
+            min_doc_xml = 15 + sum_leaf_xml_min + (1 if resolved_cause == "mid_page" else 0)
+            min_depth = 4 if total_cand_leaves >= 1 else 2
             require(budgets["max_archive_entries"] >= 2, f"{stem}: DOCX requires max_archive_entries >= 2")
             require(budgets["max_object_depth"] >= min_depth, f"{stem}: DOCX requires max_object_depth >= {min_depth}")
             require(
@@ -1912,17 +1992,38 @@ def check_ok_bundle_semantics(
                 budgets["max_total_decoded_bytes"] >= 15 + min_doc_xml,
                 f"{stem}: DOCX requires max_total_decoded_bytes >= {15 + min_doc_xml}",
             )
+            if resolved_cause == "mid_page":
+                eff_stream_cap = min(
+                    budgets["max_decoded_stream_bytes"],
+                    budgets["max_total_decoded_bytes"],
+                    max(budgets["decompression_ratio_grace_bytes"], (input_bytes - 22) * budgets["max_decompression_ratio"]),
+                )
+                _check_mid_page_truncation_feasibility(
+                    stem,
+                    emitted_blocks=block_count,
+                    emitted_leaves=len(leaves),
+                    emitted_bytes=output_bytes,
+                    new_container=0,
+                    max_cand_leaf_bytes=max(1, (3 * eff_stream_cap) // 2),
+                    budgets=budgets,
+                )
         elif fmt_kind == "xlsx":
             require(input_bytes >= 22, f"{stem}: valid XLSX ZIP requires input_bytes >= 22, got {input_bytes}")
             distinct_sheets = {str(b["loc"]["part"]) for b in leaves}  # type: ignore[index]
-            min_entries = 3 + len(distinct_sheets)
-            min_depth = 5 if leaves else 3
+            min_sheets_opened = max(len(distinct_sheets), 1 if total_cand_leaves >= 1 else 0)
+            min_entries = 3 + min_sheets_opened
+            min_depth = 5 if total_cand_leaves >= 1 else 3
             distinct_literals = {
                 str(c) for b in leaves for c in b["cells"] if str(c) != "" and str(c) not in ("TRUE", "FALSE")  # type: ignore[index]
             }
-            max_lit = max((len(s.encode("utf-8")) for s in distinct_literals), default=0)
-            min_single_stream = max(15, 25 if leaves else 15, max_lit + 7)
-            min_total_decoded = 3 * 15 + len(distinct_sheets) * 25 + sum(len(s.encode("utf-8")) for s in distinct_literals)
+            max_lit_min = max((min_xml_encoded_bytes(s) for s in distinct_literals), default=0)
+            min_single_stream = max(15, 25 if total_cand_leaves >= 1 else 15, max_lit_min + 7)
+            min_total_decoded = (
+                3 * 15
+                + min_sheets_opened * 25
+                + sum(min_xml_encoded_bytes(s) for s in distinct_literals)
+                + (1 if (resolved_cause == "mid_page" and not distinct_literals) else 0)
+            )
             require(
                 budgets["max_archive_entries"] >= min_entries,
                 f"{stem}: XLSX requires max_archive_entries >= {min_entries}, got {budgets['max_archive_entries']}",
@@ -1939,19 +2040,58 @@ def check_ok_bundle_semantics(
                 budgets["max_total_decoded_bytes"] >= min_total_decoded,
                 f"{stem}: XLSX requires max_total_decoded_bytes >= {min_total_decoded}, got {budgets['max_total_decoded_bytes']}",
             )
+            if resolved_cause == "mid_page":
+                eff_stream_cap = min(
+                    budgets["max_decoded_stream_bytes"],
+                    budgets["max_total_decoded_bytes"],
+                    max(budgets["decompression_ratio_grace_bytes"], (input_bytes - 22) * budgets["max_decompression_ratio"]),
+                )
+                max_xlsx_row_bytes = 16_384 * max(1, (3 * eff_stream_cap) // 2) + 16_383
+                _check_mid_page_truncation_feasibility(
+                    stem,
+                    emitted_blocks=block_count,
+                    emitted_leaves=len(leaves),
+                    emitted_bytes=output_bytes,
+                    new_container=0,
+                    max_cand_leaf_bytes=max_xlsx_row_bytes,
+                    budgets=budgets,
+                )
         elif fmt_kind == "xml":
-            min_xml_depth = 2 if len(leaves) >= 2 else 1
+            min_xml_depth = 2 if total_cand_leaves >= 2 else 1
+            min_tag_bytes = 7 if total_cand_leaves >= 1 else 4
+            min_req_input = min_tag_bytes + sum_leaf_utf8 + (1 if resolved_cause == "mid_page" else 0)
             require(
-                input_bytes >= 4 + sum_leaf_utf8,
-                f"{stem}: XML requires input_bytes >= {4 + sum_leaf_utf8}, got {input_bytes}",
+                input_bytes >= min_req_input,
+                f"{stem}: XML requires input_bytes >= {min_req_input}, got {input_bytes}",
             )
             require(
                 budgets["max_object_depth"] >= min_xml_depth,
-                f"{stem}: XML with {len(leaves)} leaves requires max_object_depth >= {min_xml_depth}",
+                f"{stem}: XML with {total_cand_leaves} candidate leaves requires max_object_depth >= {min_xml_depth}",
             )
+            if resolved_cause == "mid_page":
+                rem_xml_bytes = input_bytes - 7 - sum_leaf_utf8
+                _check_mid_page_truncation_feasibility(
+                    stem,
+                    emitted_blocks=block_count,
+                    emitted_leaves=len(leaves),
+                    emitted_bytes=output_bytes,
+                    new_container=0,
+                    max_cand_leaf_bytes=rem_xml_bytes,
+                    budgets=budgets,
+                )
         elif fmt_kind in ("markdown", "html"):
-            if leaves:
-                require(input_bytes >= 1, f"{stem}: non-empty {fmt_kind} requires input_bytes >= 1")
+            if total_cand_leaves >= 1:
+                require(input_bytes >= 1, f"{stem}: non-empty/truncated {fmt_kind} requires input_bytes >= 1")
+            if resolved_cause == "mid_page":
+                _check_mid_page_truncation_feasibility(
+                    stem,
+                    emitted_blocks=block_count,
+                    emitted_leaves=len(leaves),
+                    emitted_bytes=output_bytes,
+                    new_container=0,
+                    max_cand_leaf_bytes=3 * input_bytes,
+                    budgets=budgets,
+                )
 
 
 PDF_UNINSPECTED_ONLY_CODES = frozenset(
@@ -3247,6 +3387,19 @@ def main() -> None:
         lambda: check_ok_bundle_semantics("pdf-33-scalars-1-glyph-bad", r33, d33, l33, cov=c33, expected_subject_uri="urn:docprims:receipt:" + "ab" * 32),
         "33-'A' pdf:line cannot pass with max_positioned_glyphs=1 (<= 32 scalars/glyph)",
     )
+    # Mapped tabs and multi-space/33-scalar lines also cannot come from 1 glyph; 2x32-'A' + 1 isolated synthesized space fits in 2 glyphs
+    for ws_line_33 in ("A" + "\t" * 31 + "B", "A" + " " * 31 + "B", "A" * 16 + " " + "B" * 16):
+        rw, dw, cw, lw = make_single_line_pdf_bundle(ws_line_33)
+        lw["budgets"]["max_positioned_glyphs"] = 1  # type: ignore[index]
+        assert_semantic_failure(
+            lambda r=rw, d=dw, c=cw, l=lw: check_ok_bundle_semantics(
+                "pdf-ws-33-1-glyph-bad", r, d, l, cov=c, expected_subject_uri="urn:docprims:receipt:" + "ab" * 32
+            ),
+            f"33-scalar whitespace line {ws_line_33!r} cannot pass with max_positioned_glyphs=1",
+        )
+    r65, d65, c65, l65 = make_single_line_pdf_bundle("A" * 32 + " " + "B" * 32)
+    l65["budgets"]["max_positioned_glyphs"] = 2  # type: ignore[index]
+    check_ok_bundle_semantics("pdf-65-isolated-space-2-glyphs-ok", r65, d65, l65, cov=c65, expected_subject_uri="urn:docprims:receipt:" + "ab" * 32)
 
     # 1 admitted line + 1 rejected mid-page line requires >= 2 positioned glyphs under BOTH max_output_bytes and max_blocks cutoffs!
     for cutoff_label, mb_val, mo_val in (("max_output_bytes", 50000, 2), ("max_blocks", 2, 52428800)):
@@ -3292,6 +3445,175 @@ def main() -> None:
             ),
             f"non-empty XLSX cannot succeed with {xlsx_struct_budget}=1",
         )
+
+    # PPTX picture markup lower bounds (image_count=100) + rejected-candidate truncation structure (DOCX/XLSX/PPTX/XML)
+    pptx_100_pics_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["image_only_pages"]},
+        "text": "",
+        "pages": [
+            {
+                "page": 1,
+                "width_mpt": 960000,
+                "height_mpt": 540000,
+                "rotation_deg": 0,
+                "line_count": 0,
+                "utf8_bytes": 0,
+                "scalar_count": 0,
+                "image_count": 100,
+                "unmapped_glyph_count": 0,
+            }
+        ],
+        "blocks": [],
+    }
+    pptx_100_pics_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    pptx_100_pics_rec["format"] = {"family": "ooxml", "kind": "pptx"}
+    pptx_100_pics_rec["quality"] = copy.deepcopy(pptx_100_pics_doc["quality"])
+    pptx_100_pics_cov: dict[str, object] = {
+        "capabilities": ["contract: coverage-attestation/v0"],
+        "attestation_id": "urn:uuid:00000000-0000-4000-8000-000000000098",
+        "subject": {"subject_uri": "urn:docprims:receipt:" + "cd" * 32},
+        "emitter": {"name": "docprims", "version": "0.2.0", "relation": "producer"},
+        "as_of": "2026-12-10T00:00:00Z",
+        "coverage_state": "partial",
+        "claims": [
+            {"scope": {"prefix": "pages"}, "basis": "confirmed", "method": "enumerated", "volume": {"unit": "pages_enumerated", "observed": 1, "expected": 1}}
+        ],
+        "gaps": [{"code": "image_only", "scope": {"partition": {"page": "1"}}}],
+    }
+    for bad_pic_stream_b, bad_pic_tot_b in ((15, 419430400), (104857600, 60)):
+        bad_pptx_pic_lim = copy.deepcopy(def_lim)
+        bad_pptx_pic_lim["budgets"]["max_decoded_stream_bytes"] = bad_pic_stream_b  # type: ignore[index]
+        bad_pptx_pic_lim["budgets"]["max_total_decoded_bytes"] = bad_pic_tot_b  # type: ignore[index]
+        assert_semantic_failure(
+            lambda l=bad_pptx_pic_lim: check_ok_bundle_semantics(
+                "pptx-100-pics-underbudget",
+                pptx_100_pics_rec,
+                pptx_100_pics_doc,
+                l,
+                cov=pptx_100_pics_cov,
+                expected_subject_uri="urn:docprims:receipt:" + "cd" * 32,
+            ),
+            f"PPTX with image_count=100 cannot pass stream={bad_pic_stream_b}/total={bad_pic_tot_b}",
+        )
+
+    # UTF-16 3-byte-UTF-8-heavy DOCX positive check (1000 '東' scalars = 3000 UTF-8 bytes, valid in ~2040-byte UTF-16 word/document.xml)
+    cjk_str = "東" * 1000
+    utf16_docx_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": cjk_str,
+        "blocks": [
+            {
+                "id": "b0",
+                "kind": "docx:paragraph",
+                "text": cjk_str,
+                "doc_text_range": {"start_byte": 0, "end_byte": 3000},
+                "loc": {"kind": "docx:locator", "part": "word/document.xml", "paragraph_index": 0},
+            }
+        ],
+    }
+    utf16_docx_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    utf16_docx_rec["format"] = {"family": "ooxml", "kind": "docx"}
+    utf16_docx_lim = copy.deepcopy(def_lim)
+    utf16_docx_lim["budgets"]["max_decoded_stream_bytes"] = 2200  # type: ignore[index]
+    utf16_docx_lim["budgets"]["max_total_decoded_bytes"] = 2500  # type: ignore[index]
+    check_ok_bundle_semantics("utf16-cjk-docx-ok", utf16_docx_rec, utf16_docx_doc, utf16_docx_lim)
+
+    # Zero-output truncate_partial depth & archive-entry bounds (DOCX depth=2, XLSX depth=3 & entries=3, PPTX depth=2, XML 1-leaf+1-rejected depth=1)
+    cap0_trunc_lim = copy.deepcopy(def_lim)
+    cap0_trunc_lim["output_overflow"] = "truncate_partial"
+    cap0_trunc_lim["budgets"]["max_output_bytes"] = 0  # type: ignore[index]
+
+    for z_fmt, z_bad_depth in (("docx", 2), ("xlsx", 3)):
+        z_doc: dict[str, object] = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+            "text": "",
+            "blocks": [],
+        }
+        z_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+        z_rec["format"] = {"family": "ooxml", "kind": z_fmt}
+        z_rec["quality"] = copy.deepcopy(z_doc["quality"])
+        z_lim = copy.deepcopy(cap0_trunc_lim)
+        z_lim["budgets"]["max_object_depth"] = z_bad_depth  # type: ignore[index]
+        assert_semantic_failure(
+            lambda r=z_rec, d=z_doc, l=z_lim: check_ok_bundle_semantics(f"{z_fmt}-cap0-underdepth", r, d, l),
+            f"zero-output truncated {z_fmt} still constructed rejected candidate leaf so depth={z_bad_depth} is impossible",
+        )
+    xlsx_cap0_entries3_lim = copy.deepcopy(cap0_trunc_lim)
+    xlsx_cap0_entries3_lim["budgets"]["max_archive_entries"] = 3  # type: ignore[index]
+    xlsx_cap0_doc = {"capabilities": ["contract: docprims-extraction/v0"], "quality": {"status": "partial", "reasons": ["limit_truncated"]}, "text": "", "blocks": []}
+    xlsx_cap0_rec = copy.deepcopy(ex6_rec_full)
+    xlsx_cap0_rec["quality"] = copy.deepcopy(xlsx_cap0_doc["quality"])
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("xlsx-cap0-entries3", xlsx_cap0_rec, xlsx_cap0_doc, xlsx_cap0_entries3_lim),
+        "zero-output truncated XLSX opened a worksheet for the rejected row so max_archive_entries=3 is impossible",
+    )
+
+    pptx_cap0_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": "",
+        "pages": [{"page": 1, "width_mpt": 960000, "height_mpt": 540000, "rotation_deg": 0, "line_count": 0, "utf8_bytes": 0, "scalar_count": 0, "image_count": 0, "unmapped_glyph_count": 0}],
+        "blocks": [],
+    }
+    pptx_cap0_rec = copy.deepcopy(pptx_100_pics_rec)
+    pptx_cap0_rec["quality"] = copy.deepcopy(pptx_cap0_doc["quality"])
+    pptx_cap0_cov = copy.deepcopy(pptx_100_pics_cov)
+    pptx_cap0_cov["gaps"] = [{"code": "limit_truncated", "scope": {"partition": {"page": "1"}}}]
+    pptx_cap0_lim = copy.deepcopy(cap0_trunc_lim)
+    pptx_cap0_lim["budgets"]["max_object_depth"] = 2  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "pptx-cap0-underdepth", pptx_cap0_rec, pptx_cap0_doc, pptx_cap0_lim, cov=pptx_cap0_cov, expected_subject_uri="urn:docprims:receipt:" + "cd" * 32
+        ),
+        "zero-output mid-slide truncated PPTX constructed rejected <a:p> so max_object_depth=2 is impossible",
+    )
+
+    xml_trunc_1admitted_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": "A",
+        "blocks": [{"id": "b0", "kind": "xml:text", "text": "A", "doc_text_range": {"start_byte": 0, "end_byte": 1}, "loc": {"kind": "xml:locator", "index": 0}}],
+    }
+    xml_trunc_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    xml_trunc_rec["format"] = {"family": "text", "kind": "xml"}
+    xml_trunc_rec["input_bytes"] = 32
+    xml_trunc_rec["quality"] = copy.deepcopy(xml_trunc_1admitted_doc["quality"])
+    xml_trunc_depth1_lim = copy.deepcopy(def_lim)
+    xml_trunc_depth1_lim["output_overflow"] = "truncate_partial"
+    xml_trunc_depth1_lim["budgets"]["max_blocks"] = 1  # type: ignore[index]
+    xml_trunc_depth1_lim["budgets"]["max_object_depth"] = 1  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("xml-trunc-2leaves-depth1", xml_trunc_rec, xml_trunc_1admitted_doc, xml_trunc_depth1_lim),
+        "XML with 1 admitted leaf + 1 rejected leaf requires child element boundary (max_object_depth >= 2)",
+    )
+
+    # Impossible limit_truncated feasibility controls (PDF max_positioned_glyphs=3 with huge output budgets; XML input_bytes=16 with 1000 caps)
+    bad_ex3b_unfeasible_lim = copy.deepcopy(ex3b_lim)
+    bad_ex3b_unfeasible_lim["budgets"]["max_positioned_glyphs"] = 3  # type: ignore[index]
+    bad_ex3b_unfeasible_lim["budgets"]["max_output_bytes"] = 1_000_000  # type: ignore[index]
+    bad_ex3b_unfeasible_lim["budgets"]["max_blocks"] = 50_000  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "ex3b-impossible-truncation", ex3b_rec, ex3b_doc, bad_ex3b_unfeasible_lim, cov=ex3b_cov, expected_subject_uri=ex3b_subj
+        ),
+        "PDF with 3 positioned glyphs cannot trigger max_output_bytes=1000000 or max_blocks=50000 truncation",
+    )
+
+    bad_xml_unfeasible_rec = copy.deepcopy(xml_trunc_rec)
+    bad_xml_unfeasible_rec["input_bytes"] = 16
+    bad_xml_unfeasible_lim = copy.deepcopy(def_lim)
+    bad_xml_unfeasible_lim["output_overflow"] = "truncate_partial"
+    bad_xml_unfeasible_lim["budgets"]["max_blocks"] = 1000  # type: ignore[index]
+    bad_xml_unfeasible_lim["budgets"]["max_output_bytes"] = 1000  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "xml-impossible-truncation", bad_xml_unfeasible_rec, xml_trunc_1admitted_doc, bad_xml_unfeasible_lim
+        ),
+        "16-byte XML cannot trigger max_blocks=1000 or max_output_bytes=1000 truncation",
+    )
 
     total_neg = SCHEMA_NEG_CONTROLS + SEMANTIC_NEG_CONTROLS
     print(
