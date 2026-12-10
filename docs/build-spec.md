@@ -5,7 +5,7 @@
   - [ADR-0007](decisions/ADR-0007-profile-b-go-and-rust-lockstep.md) — Profile B architecture, pure-Go + single-crate Rust core, C-ABI/`cgo`/`napi-rs` retirement, public cutover
   - [DDR-0001](decisions/DDR-0001-ooxml-and-pdf-block-granularity.md) — `pdf:page` -> `pdf:line` hierarchy and OOXML coarse block granularity (supersedes `SDR-0002`)
   - [DDR-0002](decisions/DDR-0002-extraction-v0-contracts-and-profiles.md) — `contract: docprims-extraction/v0` family, canonical JCS `document`, `receipt`, `limits`, and `coverage-attestation/v0` composition
-  - [SecDR-0001](decisions/SecDR-0001-container-and-pdf-resource-bounds.md) — 14-budget `LimitsProfile`, empty-user-password `/Standard` R2–R6 encryption posture, skipped image codecs, and 5-phase refusal precedence
+  - [SecDR-0001](decisions/SecDR-0001-container-and-pdf-resource-bounds.md) — 16-budget `LimitsProfile`, empty-user-password `/Standard` R2–R6 encryption posture, skipped image codecs, and 5-phase refusal precedence
 - **Normative Profile & Schemas:**
   - [`docs/spec/text-assembly-v0.md`](spec/text-assembly-v0.md) (`docprims-text-assembly/v0`)
   - [`schemas/docprims-extraction/v0/`](../schemas/docprims-extraction/v0/README.md) (`contract: docprims-extraction/v0`)

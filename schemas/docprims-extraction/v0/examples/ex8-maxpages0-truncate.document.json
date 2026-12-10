@@ -1,0 +1,14 @@
+{
+  "capabilities": [
+    "contract: docprims-extraction/v0"
+  ],
+  "quality": {
+    "status": "partial",
+    "reasons": [
+      "limit_truncated"
+    ]
+  },
+  "text": "",
+  "pages": [],
+  "blocks": []
+}

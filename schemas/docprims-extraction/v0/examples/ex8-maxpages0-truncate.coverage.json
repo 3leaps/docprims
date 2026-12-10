@@ -1,0 +1,41 @@
+{
+  "capabilities": [
+    "contract: coverage-attestation/v0"
+  ],
+  "attestation_id": "urn:uuid:00000000-0000-4000-8000-000000000008",
+  "subject": {
+    "subject_uri": "urn:docprims:receipt:cfe9263579383fc07e11f7afe8f3dd3af6a5db4e4aadcbb64affdca0c6820d04"
+  },
+  "emitter": {
+    "name": "docprims",
+    "version": "0.2.0",
+    "relation": "producer"
+  },
+  "as_of": "2026-12-10T00:00:00Z",
+  "coverage_state": "partial",
+  "claims": [
+    {
+      "scope": {
+        "prefix": "pages"
+      },
+      "basis": "confirmed",
+      "method": "enumerated",
+      "volume": {
+        "unit": "pages_enumerated",
+        "observed": 0,
+        "expected": 2
+      }
+    }
+  ],
+  "gaps": [
+    {
+      "code": "limit_truncated",
+      "scope": {
+        "prefix": "pages"
+      }
+    }
+  ],
+  "protection": {
+    "default_action": "block_export"
+  }
+}

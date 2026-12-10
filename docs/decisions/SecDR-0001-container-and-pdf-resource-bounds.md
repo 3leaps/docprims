@@ -34,20 +34,20 @@ Untrusted documents from uploads, crawls, email attachments, or adversarial corp
      - Global `/Pages` visited-node uniqueness: `/Pages` enumeration tracks all visited `/Pages` and `/Page` object IDs globally (rejecting both back-edge cycles and diamond/shared-subgraph reuse with `malformed: cyclic_object_graph` in `O(max_objects)` work).
      - `max_xobject_depth` (Form XObject invocation stack; back-edges fail with `malformed: cyclic_object_graph`).
      - `max_content_operators` (single call-wide monotonic counter across all page streams and invoked Form XObjects).
-     - `max_positioned_glyphs` (single call-wide pre-grouping counter across all glyph codes evaluated in `Tj`/`'`/`"`/`TJ`, paired with a hard `<= 32` scalar-per-glyph CMap expansion cap).
+     - `max_positioned_glyphs` (single call-wide pre-grouping counter across all glyph codes evaluated in `Tj`/`'`/`"`/`TJ`, paired with a universal `<= 32` scalar-per-glyph expansion cap across both `/ToUnicode` CMaps and simple-font glyph-name resolution, and `O(G log G)` indexed line/space sweep).
      - `max_recovery_scan_bytes` (at most **one linear pass** over at most `max_recovery_scan_bytes` from EOF on broken xrefs; revisited `/Prev` or `startxref` byte offsets fail immediately with `malformed: cyclic_object_graph`).
-2. **Fail-Closed Structural Budgets vs Explicit `output_overflow` Policy**:
-   - All 13 structural, archive, decompression, filter-chain, operator, and glyph budgets **always** fail closed with `Refusal { kind: "limit_exceeded", code: "<budget_name>", budget }`.
-   - Output budgets (`max_pages`, `max_blocks`, `max_output_bytes`) default to `output_overflow: "refuse"` and support opt-in `output_overflow: "truncate_partial"`.
+2. **Fail-Closed Structural Budgets vs Explicit `output_overflow` Immediate-Stop Policy**:
+   - All 13 structural, archive, decompression, filter-chain, operator, and glyph budgets **always** fail closed with `Refusal { kind: "limit_exceeded", code: "<budget_name>", budget }` (omitting implementation-dependent `observed` counts so refusals remain byte-identical across trees).
+   - Output budgets (`max_pages`, `max_blocks`, `max_output_bytes`) admit whole leaves atomically (reserving `+2` blocks for a container plus its first leaf), default to `output_overflow: "refuse"`, and under opt-in `output_overflow: "truncate_partial"` **stop content and subsequent page execution immediately** at the first un-admitted page or whole leaf without slicing leaves mid-string or executing the rejected suffix, merging `"limit_truncated"` into sorted `quality.reasons` and `coverage-attestation/v0` `gaps`.
 3. **Strict User-Password-Only PDF Security Posture & Restricted Encrypted Success**:
    - PDF `/Filter /Standard` (revisions R2–R6) runs **exclusively the user-password authentication procedure** against `""` (never attempting owner-password recovery) and refuses inconsistent `/V`, `/R`, `/Length`, or `/CF` combinations.
    - `receipt.schema.json` restricts `outcome: "ok"` with `security_posture.state: "encrypted"` strictly to `format.kind == "pdf"`, `handler == "standard"`, `revision in {2,3,4,5,6}`, and `empty_user_password == true`.
 4. **Strict Offset-0 PDF Header, DOCTYPE Prohibition & Skipped Image Codecs**:
-   - PDF inputs must begin with `%PDF-` at byte offset `0` (leading junk refuses with `malformed: invalid_pdf_header`).
+   - PDF inputs must begin at byte offset `0` with `%PDF-1.[0-9]` or `%PDF-2.[0-9]` (unsupported major versions or leading junk refuse in Phase 3 with `malformed: invalid_pdf_header`).
    - In XML and OOXML, every `<!DOCTYPE` and `<!ENTITY` declaration (internal or external subset) is rejected immediately with `malformed: invalid_xml` before expansion.
    - Image-only filters (`DCTDecode`, `JPXDecode`, `JBIG2Decode`, `CCITTFaxDecode`), active content (`/JS`), and remote references are never decoded, executed, or fetched.
 5. **Deterministic 5-Phase Refusal Precedence**:
-   - Simultaneous violations evaluate in the fixed 5-phase order specified in [`docs/spec/text-assembly-v0.md` §5.3](../spec/text-assembly-v0.md).
+   - Simultaneous violations evaluate in the fixed 5-phase order specified in [`docs/spec/text-assembly-v0.md` §5.6](../spec/text-assembly-v0.md).
 
 ## Consequences
 
