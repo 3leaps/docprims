@@ -1419,10 +1419,21 @@ def check_document_invariants(
                     )
                     pptx_slide_para_counts[pid] = exp_p_idx + 1
 
-            elif bkind == "xml:text":
+            elif bkind in (
+                "xml:text",
+                "markdown:heading",
+                "markdown:paragraph",
+                "markdown:list_item",
+                "markdown:code",
+                "html:heading",
+                "html:paragraph",
+                "html:list_item",
+                "html:code",
+                "html:blockquote",
+            ):
                 require(
                     loc["index"] == leaf_idx,
-                    f"{label}:{bid}: xml:locator.index {loc['index']} != emitted leaf index {leaf_idx}",
+                    f"{label}:{bid}: {loc['kind']}.index {loc['index']} != emitted leaf index {leaf_idx}",
                 )
 
             elif bkind == "docx:paragraph":
@@ -1497,8 +1508,10 @@ def check_document_invariants(
             require(leaf_text.strip(TRIM_WS) != "", f"{label}:{leaf['id']}: xlsx:row text is whitespace-only")
         elif leaf_kind in ("markdown:code", "html:code"):
             require(
-                leaf_text.strip(TRIM_WS) != "" and not leaf_text.startswith("\n") and not leaf_text.endswith("\n"),
-                f"{label}:{leaf['id']}: {leaf_kind} text is whitespace-only or has leading/trailing LF",
+                leaf_text.strip(TRIM_WS) != ""
+                and not leaf_text.startswith("\n")
+                and not leaf_text.endswith((" ", "\t", "\n")),
+                f"{label}:{leaf['id']}: {leaf_kind} text is whitespace-only or has leading LF or trailing whitespace: {leaf_text!r}",
             )
         else:
             require(
@@ -1994,63 +2007,59 @@ def _check_xlsx_literal_stream_packing(
         if not can_use_shared:
             return best_cand
 
-        # 2. Reuse an ALREADY-SHARED literal (`max_shared_lit_utf8 >= 1` ACTUALLY placed in `xl/sharedStrings.xml` in THIS placement state!):
-        # Note: if `sh_stream_bytes == 0` but `has_any_1byte_lit` is true, a 1-byte literal could optionally sit in `sharedStrings` (+11+16 bytes),
-        # which only yields `max_shared_lit_utf8 = 1` (already dominated by Case 3 / inline). When `max_shared_lit_utf8 >= 1` (`sh_stream_bytes > 0`),
-        # referencing that shared entry `1 + ce` times (`<= 16,384`) costs `15 * ce` additional worksheet bytes and `0` additional `sharedStrings` bytes!
+        # 2. Reuse an ALREADY-SHARED literal (`max_shared_lit_utf8 >= 1` ACTUALLY placed in `xl/sharedStrings.xml` in THIS placement state!)
+        #    INCLUDING mixed rows combining `ct_sh` shared-string cells (`1 <= ct_sh <= 16,384`) AND `0` or `1` inline cell carrying residual
+        #    inline XML bytes (`rem_inline_after = rem_last_only - 15 * ce_total`, since adding an extra cell frame `<c><v>0</v></c>` costs
+        #    15 worksheet bytes whether shared or inline)!
         if sh_stream_bytes > 0 and max_shared_lit_utf8 >= 1:
             max_ce_reuse = min(16_383, rem_last_only // 15)
-            ct_reuse = 1 + max_ce_reuse
-            best_cand = max(best_cand, 16_383 + ct_reuse * max_shared_lit_utf8)
+            # Option 2a: pure shared-string reuse across `1 + max_ce_reuse` cells
+            ct_pure = 1 + max_ce_reuse
+            rem_after_pure = rem_last_only - 15 * max_ce_reuse
+            # Even when all `ct_pure` cells are created (`<= 16,384`), if `ct_pure < 16,384` any leftover `rem_after_pure < 15` cannot add
+            # another `<c>` element, OR if we replace ONE of the `ct_pure` cells with an inline cell, we replace `max_shared_lit_utf8`
+            # with `1 + (3 * (rem_last_only - 15 * (ct_pure - 1))) // 2`! Let's check BOTH:
+            # - `ct_sh` shared cells + `0` inline cells (`ct_sh = ct_pure`): `16_383 + ct_pure * max_shared_lit_utf8`
+            # - `ct_sh` shared cells + `1` inline cell (`1 + ct_sh = ct_total <= ct_pure`, using `ce_tot = ct_sh` extra cells, so `ct_sh` in `0 .. max_ce_reuse`):
+            #   total UTF-8 = `16_383 + ct_sh * max_shared_lit_utf8 + 1 + (3 * (rem_last_only - 15 * ct_sh)) // 2`!
+            #   Since each `+1` on `ct_sh` adds `max_shared_lit_utf8` and subtracts `~22.5` inline UTF-8 bytes (`15 * 1.5`), this linear
+            #   function attains its maximum at one of its endpoints `ct_sh = 0` (pure inline, already in `best_cand`) or `ct_sh = max_ce_reuse`
+            #   (and `max_ce_reuse - 1` for floor parity)!
+            best_cand = max(best_cand, 16_383 + ct_pure * max_shared_lit_utf8)
+            for ct_sh_mix in {max_ce_reuse, max(0, max_ce_reuse - 1)}:
+                if ct_sh_mix >= 1 and (ct_sh_mix + 1) <= 16_384:
+                    rem_inline_mix = rem_last_only - 15 * ct_sh_mix
+                    if rem_inline_mix >= 0:
+                        inline_u8_mix = 1 + (3 * rem_inline_mix) // 2
+                        best_cand = max(best_cand, 16_383 + ct_sh_mix * max_shared_lit_utf8 + inline_u8_mix)
 
         # 3. Synthesize a NEW `<si><t>...</t></si>` entry inside `xl/sharedStrings.xml` (+15 tag bytes + `si_xml >= 1` payload bytes,
         # opening `sharedStrings.xml` with `>= 11` root bytes if `sh_stream_bytes == 0`) and reference it across `ct = 1 + ce <= 16,384` cells
-        # (`s_new = s_load + 15 * ce`), checking exact `max_sh_given_s(s_new, require_sh_open=True)` for EVERY candidate `ce`!
+        # (`s_new = s_load + 15 * ce`, plus any leftover inline bytes on one extra inline cell if `sh_new` hits `eff_single_cap` first!),
+        # evaluating EVERY integer `ce` in `0 .. max_valid_ce` (`<= 16,383`, `< 0.5 ms` in Python — ZERO missed budget-transition breakpoints!):
         sh_base_open = sh_stream_bytes if sh_stream_bytes > 0 else 11
         max_sh_at_ce0 = max_sh_given_s(s_load, True)
         if max_sh_at_ce0 >= sh_base_open + 16:
-            # Find largest `ce` in `0..16383` for which `max_sh_given_s(s_load + 15 * ce, True) >= sh_base_open + 16` via binary search!
-            lo_ce, hi_ce = 0, min(16_383, (eff_single_cap - s_load) // 15)
-            max_valid_ce = -1
-            while lo_ce <= hi_ce:
-                mid_ce = (lo_ce + hi_ce) // 2
-                if max_sh_given_s(s_load + 15 * mid_ce, True) >= sh_base_open + 16:
-                    max_valid_ce = mid_ce
-                    lo_ce = mid_ce + 1
-                else:
-                    hi_ce = mid_ce - 1
-
-            if max_valid_ce >= 0:
-                # Because `s_new` crossing `grace` (`s_load <= grace < s_new`) or `sh_new` crossing `grace` introduces at most two
-                # piecewise-quadratic segments on `[0, max_valid_ce]`, evaluate the exact endpoints, grace-threshold breakpoints,
-                # and continuous quadratic vertices of every segment!
-                cand_ces: set[int] = {0, max_valid_ce}
-                # Breakpoint where `s_load + 15 * ce` crosses `grace`:
-                if s_load <= grace:
-                    ce_grace = (grace - s_load) // 15
-                    for d in (-2, -1, 0, 1, 2):
-                        if 0 <= ce_grace + d <= max_valid_ce:
-                            cand_ces.add(ce_grace + d)
-                # Continuous quadratic vertices `(1 + ce) * (B - 15 * ce)` -> `15 * ce = (B - 15) / 2` for both `total` and `ratio` budgets B:
-                for budget_rem in (
-                    total_cap_raw - tot_others - s_load - sh_base_open - 15,
-                    ratio_cap - og_others - s_load - sh_base_open - 15,
-                    ratio_cap - og_others - s_load + grace - sh_base_open - 15,
-                ):
-                    if budget_rem > 0:
-                        v_ce = budget_rem // 30
-                        for d in (-2, -1, 0, 1, 2):
-                            if 0 <= v_ce + d <= max_valid_ce:
-                                cand_ces.add(v_ce + d)
-
-                for ce in cand_ces:
-                    s_new = s_load + 15 * ce
-                    max_sh_new = max_sh_given_s(s_new, True)
-                    si_xml = max_sh_new - sh_base_open - 15
-                    if si_xml >= 1:
-                        si_u8 = max(1, (3 * si_xml) // 2)
-                        ct = 1 + ce
-                        best_cand = max(best_cand, 16_383 + ct * si_u8)
+            max_ce_cap = min(16_383, (eff_single_cap - s_load) // 15)
+            for ce in range(max_ce_cap + 1):
+                s_new = s_load + 15 * ce
+                max_sh_new = max_sh_given_s(s_new, True)
+                if max_sh_new < sh_base_open + 16:
+                    break
+                si_xml = max_sh_new - sh_base_open - 15
+                si_u8 = max(1, (3 * si_xml) // 2)
+                ct = 1 + ce
+                best_cand = max(best_cand, 16_383 + ct * si_u8)
+                # Also check mixed `ct` references to the new `<si>` (when `max_sh_new == eff_single_cap` capped `sharedStrings`!) + 1 inline cell
+                # consuming any remaining worksheet/total/ratio headroom above `s_new + 15` and `max_sh_new`:
+                if ct < 16_384 and max_sh_new == eff_single_cap:
+                    sh_cap_og = eff_single_cap if eff_single_cap > grace else 0
+                    rem_rat_mix = ratio_cap - (og_others + sh_cap_og)
+                    max_s_mix_rat = rem_rat_mix if rem_rat_mix > grace else grace
+                    max_s_with_full_sh = min(eff_single_cap, total_cap_raw - (tot_others + eff_single_cap), max_s_mix_rat)
+                    rem_inline_extra = max_s_with_full_sh - (s_new + 15)
+                    if rem_inline_extra >= 0:
+                        best_cand = max(best_cand, 16_383 + ct * si_u8 + 1 + (3 * rem_inline_extra) // 2)
 
         return best_cand
 
@@ -2893,62 +2902,87 @@ def check_ok_bundle_semantics(
                             sheet_lit_counts[sp][cs] = sheet_lit_counts[sp].get(cs, 0) + 1
                             if cs not in lit_enc_bytes:
                                 lit_enc_bytes[cs] = min_xml_encoded_bytes(cs)
-            if resolved_cause == "mid_page":
-                if sheet_order:
-                    sheet_stats[sheet_order[-1]][0] += 1
-                    sheet_stats[sheet_order[-1]][1] += 1
-                else:
-                    sheet_order.append("__cand_sheet__")
-                    sheet_stats["__cand_sheet__"] = [1, 1]
-                    sheet_lit_counts["__cand_sheet__"] = {}
+            # Helper to build `sheet_min_by_part` and evaluate `_check_xlsx_literal_stream_packing` for a candidate sheet topology
+            def eval_xlsx_topology(
+                cand_on_new_sheet: bool,
+            ) -> tuple[bool, str, int, int, list[int], int]:
+                t_order = list(sheet_order)
+                t_stats = {sp: list(sheet_stats[sp]) for sp in sheet_order}
+                t_lits = {sp: dict(sheet_lit_counts[sp]) for sp in sheet_order}
+                if resolved_cause == "mid_page":
+                    if cand_on_new_sheet or not t_order:
+                        t_order.append("__cand_sheet__")
+                        t_stats["__cand_sheet__"] = [1, 1]
+                        t_lits["__cand_sheet__"] = {}
+                    else:
+                        t_stats[t_order[-1]][0] += 1
+                        t_stats[t_order[-1]][1] += 1
 
-            min_sheets_opened = len(sheet_order)
-            min_entries = 3 + min_sheets_opened
+                t_min_sheets = len(t_order)
+                t_min_entries = 3 + t_min_sheets
+                if budgets["max_archive_entries"] < t_min_entries:
+                    return False, f"{stem}: XLSX requires max_archive_entries >= {t_min_entries}, got {budgets['max_archive_entries']}", 0, 0, [], 0
+                t_sheet_min_map = {sp: 15 + 11 * t_stats[sp][0] + 15 * t_stats[sp][1] for sp in t_order}
+                t_sheet_mins = [t_sheet_min_map[sp] for sp in t_order]
+                t_can_shared = budgets["max_archive_entries"] >= t_min_entries + 1
+                t_max_streams = t_min_entries + (1 if t_can_shared else 0)
+                try:
+                    t_min_tot, t_max_row = _check_xlsx_literal_stream_packing(
+                        stem,
+                        sheet_order=t_order,
+                        sheet_mins=t_sheet_min_map,
+                        sheet_lit_counts=t_lits,
+                        lit_enc_bytes=lit_enc_bytes,
+                        can_use_shared=t_can_shared,
+                        input_bytes=input_bytes,
+                        budgets=budgets,
+                        need_mid_page_overflow_from=need_xlsx_cand_utf8,
+                    )
+                    return True, "", t_min_tot, t_max_row, t_sheet_mins, t_max_streams
+                except ControlFailure as exc:
+                    return False, str(exc), 0, 0, [], 0
+
             min_depth = 5 if total_cand_leaves >= 1 else 3
-            require(
-                budgets["max_archive_entries"] >= min_entries,
-                f"{stem}: XLSX requires max_archive_entries >= {min_entries}, got {budgets['max_archive_entries']}",
-            )
             require(
                 budgets["max_object_depth"] >= min_depth,
                 f"{stem}: XLSX requires max_object_depth >= {min_depth}, got {budgets['max_object_depth']}",
             )
-            # Each opened worksheet needs >= 15 root bytes (<worksheet><sheetData/></worksheet>), +11 per <row>..</row>,
-            # and +15 per non-empty cell (<c><v>0</v></c>, safe even under 100% sharedStrings index reuse!).
-            sheet_min_by_part = {sp: 15 + 11 * sheet_stats[sp][0] + 15 * sheet_stats[sp][1] for sp in sheet_order}
-            sheet_mins = [sheet_min_by_part[sp] for sp in sheet_order]
             lit_mins = list(lit_enc_bytes.values())
             max_lit_stream = max((m + 7 for m in lit_mins), default=15)
-            xlsx_streams = [15, 15, 15] + sheet_mins
-
-            # xl/sharedStrings.xml can exist ONLY if max_archive_entries permits at least 1 extra entry beyond 3 + min_sheets_opened
-            # (note: on mid_page truncation, sharedStrings.xml can ALSO exist for the rejected row if max_archive_entries >= min_entries + 1)!
-            can_use_shared = budgets["max_archive_entries"] >= min_entries + 1
-            max_possible_xlsx_streams = min_entries + (1 if can_use_shared else 0)
 
             need_xlsx_cand_utf8: int | None = None
             if resolved_cause == "mid_page":
                 sep_b = 0 if len(leaves) == 0 else 1
                 if (block_count + 1) <= budgets["max_blocks"]:
-                    # max_blocks cannot fire on the next row, so max_output_bytes MUST fire within the SAME placement solution!
                     need_xlsx_cand_utf8 = (budgets["max_output_bytes"] - output_bytes - sep_b) + 1
                     require(
                         need_xlsx_cand_utf8 >= 1,
                         f"{stem}: invalid mid-page XLSX output_bytes ({output_bytes}) > max_output_bytes ({budgets['max_output_bytes']})",
                     )
 
-            # Solve joint stream, aggregate total, positive/zero-grace archive ratio, and (when truncated) residual candidate row feasibility!
-            min_total_decoded, max_xlsx_row_bytes = _check_xlsx_literal_stream_packing(
-                stem,
-                sheet_order=sheet_order,
-                sheet_mins=sheet_min_by_part,
-                sheet_lit_counts=sheet_lit_counts,
-                lit_enc_bytes=lit_enc_bytes,
-                can_use_shared=can_use_shared,
-                input_bytes=input_bytes,
-                budgets=budgets,
-                need_mid_page_overflow_from=need_xlsx_cand_utf8,
-            )
+            # Evaluate same-worksheet placement first; when `resolved_cause == "mid_page"` and `sheet_order` is non-empty,
+            # ALSO allow the rejected row to be the first row of a newly opened subsequent worksheet (`sheet{K+1}.xml`, charging
+            # +1 archive entry and +41 fresh worksheet framing bytes)!
+            ok_same, err_same, min_total_decoded, max_xlsx_row_bytes, chosen_sheet_mins, max_possible_xlsx_streams = eval_xlsx_topology(False)
+            if resolved_cause == "mid_page" and sheet_order:
+                ok_next, _, tot_next, row_next, mins_next, streams_next = eval_xlsx_topology(True)
+                if not ok_same and ok_next:
+                    ok_same = True
+                    min_total_decoded = tot_next
+                    max_xlsx_row_bytes = row_next
+                    chosen_sheet_mins = mins_next
+                    max_possible_xlsx_streams = streams_next
+                elif ok_same and ok_next:
+                    if row_next > max_xlsx_row_bytes:
+                        max_xlsx_row_bytes = row_next
+                    if tot_next < min_total_decoded:
+                        min_total_decoded = tot_next
+                        chosen_sheet_mins = mins_next
+                        max_possible_xlsx_streams = streams_next
+            if not ok_same:
+                raise ControlFailure(err_same)
+
+            xlsx_streams = [15, 15, 15] + chosen_sheet_mins
             _check_ooxml_stream_and_ratio_bounds(
                 stem,
                 "xlsx",
@@ -5502,6 +5536,183 @@ def main() -> None:
             f"complete 1,000-char {txt_fmt} paragraph cannot succeed with input_bytes=1",
             expected_substr=f"{txt_fmt} requires input_bytes >=",
         )
+
+    # Markdown and HTML code-block leading-indentation preservation, monotonic locator index, and trailing-whitespace rejection controls
+    for c_fmt, h_kind, c_kind, loc_k in (
+        ("markdown", "markdown:heading", "markdown:code", "markdown:locator"),
+        ("html", "html:heading", "html:code", "html:locator"),
+    ):
+        indented_code = "    fn main() {\n        println!(\"hi\");\n    }"
+        full_code_txt = f"Title\n{indented_code}"
+        code_doc_ok: dict[str, object] = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "complete", "reasons": []},
+            "text": full_code_txt,
+            "blocks": [
+                {
+                    "id": "b0",
+                    "kind": h_kind,
+                    "text": "Title",
+                    "doc_text_range": {"start_byte": 0, "end_byte": 5},
+                    "loc": {"kind": loc_k, "index": 0},
+                },
+                {
+                    "id": "b1",
+                    "kind": c_kind,
+                    "text": indented_code,
+                    "doc_text_range": {"start_byte": 6, "end_byte": len(full_code_txt.encode("utf-8"))},
+                    "loc": {"kind": loc_k, "index": 1},
+                },
+            ],
+        }
+        code_rec_ok: dict[str, object] = copy.deepcopy(ex6_rec_full)
+        code_rec_ok["format"] = {"family": "text", "kind": c_fmt}
+        code_rec_ok["input_bytes"] = 200
+        check_ok_bundle_semantics(f"{c_fmt}-indented-code-ok", code_rec_ok, code_doc_ok, def_lim)
+
+        bad_loc_idx_doc = copy.deepcopy(code_doc_ok)
+        bad_loc_idx_doc["blocks"][1]["loc"]["index"] = 5  # type: ignore[index]
+        assert_semantic_failure(
+            lambda r=code_rec_ok, d=bad_loc_idx_doc: check_ok_bundle_semantics(f"{c_fmt}-nonmonotonic-loc-bad", r, d, def_lim),
+            f"{c_fmt} non-monotonic {loc_k}.index rejected",
+            expected_substr="!= emitted leaf index",
+        )
+        bad_trailing_ws_code_doc = copy.deepcopy(code_doc_ok)
+        bad_trailing_code = indented_code + "   "
+        bad_full_txt = f"Title\n{bad_trailing_code}"
+        bad_trailing_ws_code_doc["text"] = bad_full_txt
+        bad_trailing_ws_code_doc["blocks"][1]["text"] = bad_trailing_code  # type: ignore[index]
+        bad_trailing_ws_code_doc["blocks"][1]["doc_text_range"]["end_byte"] = len(bad_full_txt.encode("utf-8"))  # type: ignore[index]
+        assert_semantic_failure(
+            lambda r=code_rec_ok, d=bad_trailing_ws_code_doc: check_ok_bundle_semantics(f"{c_fmt}-trailing-ws-code-bad", r, d, def_lim),
+            f"{c_fmt} {c_kind} with trailing spaces rejected",
+            expected_substr="trailing whitespace",
+        )
+
+    # Positive XLSX truncation edge controls:
+    # 1) Mixed shared-reference + inline cell row (`16,383` references to `B*500000` + `1` inline cell `~650KB` > `8,192,100,000` required):
+    b500k = "B" * 500_000
+    a499k = "A" * 499_000
+    mix_cells = [b500k, b500k, b500k, a499k, a499k, a499k]
+    mix_text = "\t".join(mix_cells)
+    xlsx_mix_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": mix_text,
+        "blocks": [
+            {
+                "id": "b0",
+                "kind": "xlsx:row",
+                "text": mix_text,
+                "cells": mix_cells,
+                "doc_text_range": {"start_byte": 0, "end_byte": len(mix_text)},
+                "loc": {"kind": "xlsx:locator", "part": "xl/worksheets/sheet1.xml", "sheet_index": 0, "sheet_name": "S1", "row_1based": 1},
+            }
+        ],
+    }
+    xlsx_mix_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    xlsx_mix_rec["input_bytes"] = 5_000_000
+    xlsx_mix_rec["quality"] = copy.deepcopy(xlsx_mix_doc["quality"])
+    xlsx_mix_lim = copy.deepcopy(def_lim)
+    xlsx_mix_lim["output_overflow"] = "truncate_partial"
+    xlsx_mix_lim["budgets"]["max_archive_entries"] = 5  # type: ignore[index]
+    xlsx_mix_lim["budgets"]["max_decoded_stream_bytes"] = 1_000_000  # type: ignore[index]
+    xlsx_mix_lim["budgets"]["max_total_decoded_bytes"] = 3_000_000  # type: ignore[index]
+    xlsx_mix_lim["budgets"]["max_output_bytes"] = len(mix_text) + 1 + 8_192_100_000 - 1  # type: ignore[index]
+    check_ok_bundle_semantics("xlsx-mixed-shared-and-inline-cand-ok", xlsx_mix_rec, xlsx_mix_doc, xlsx_mix_lim)
+
+    # 2) Shared-stream-cap / total-byte breakpoint enumeration positive control (20 distinct 2,250-scalar CJK literals, each referenced
+    #    23 times on its own worksheet 1..20, plus admitted 'A' on worksheet 21; entries=25, stream=100000, total=198000, grace=0,
+    #    requiring >= 50,500,000 candidate UTF-8 bytes achievable at ~3,800 references to a new 4,450-CJK-scalar shared literal!):
+    cjk_blocks_21: list[dict[str, object]] = []
+    cjk_texts_21: list[str] = []
+    cjk_off = 0
+    for s_i in range(20):
+        cjk_lit = chr(0x4E00 + s_i) * 2250
+        r_cells = [cjk_lit] * 23
+        r_txt = "\t".join(r_cells)
+        cjk_texts_21.append(r_txt)
+        r_b = len(r_txt.encode("utf-8"))
+        st = cjk_off if s_i == 0 else cjk_off + 1
+        en = st + r_b
+        cjk_off = en
+        cjk_blocks_21.append(
+            {
+                "id": f"b{s_i}",
+                "kind": "xlsx:row",
+                "text": r_txt,
+                "cells": r_cells,
+                "doc_text_range": {"start_byte": st, "end_byte": en},
+                "loc": {"kind": "xlsx:locator", "part": f"xl/worksheets/sheet{s_i + 1}.xml", "sheet_index": s_i, "sheet_name": f"S{s_i + 1}", "row_1based": 1},
+            }
+        )
+    st21 = cjk_off + 1
+    en21 = st21 + 1
+    cjk_texts_21.append("A")
+    cjk_blocks_21.append(
+        {
+            "id": "b20",
+            "kind": "xlsx:row",
+            "text": "A",
+            "cells": ["A"],
+            "doc_text_range": {"start_byte": st21, "end_byte": en21},
+            "loc": {"kind": "xlsx:locator", "part": "xl/worksheets/sheet21.xml", "sheet_index": 20, "sheet_name": "S21", "row_1based": 1},
+        }
+    )
+    cjk_full_text = "\n".join(cjk_texts_21)
+    cjk_full_u8 = len(cjk_full_text.encode("utf-8"))
+    xlsx_cjk_bp_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": cjk_full_text,
+        "blocks": cjk_blocks_21,
+    }
+    xlsx_cjk_bp_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    xlsx_cjk_bp_rec["input_bytes"] = 300_000
+    xlsx_cjk_bp_rec["quality"] = copy.deepcopy(xlsx_cjk_bp_doc["quality"])
+    xlsx_cjk_bp_lim = copy.deepcopy(def_lim)
+    xlsx_cjk_bp_lim["output_overflow"] = "truncate_partial"
+    xlsx_cjk_bp_lim["budgets"]["max_archive_entries"] = 25  # type: ignore[index]
+    xlsx_cjk_bp_lim["budgets"]["max_decoded_stream_bytes"] = 100_000  # type: ignore[index]
+    xlsx_cjk_bp_lim["budgets"]["max_total_decoded_bytes"] = 198_000  # type: ignore[index]
+    xlsx_cjk_bp_lim["budgets"]["decompression_ratio_grace_bytes"] = 0  # type: ignore[index]
+    xlsx_cjk_bp_lim["budgets"]["max_output_bytes"] = cjk_full_u8 + 1 + 50_500_000 - 1  # type: ignore[index]
+    check_ok_bundle_semantics("xlsx-cjk-shared-cap-breakpoint-ok", xlsx_cjk_bp_rec, xlsx_cjk_bp_doc, xlsx_cjk_bp_lim)
+
+    # 3) Worksheet-transition truncation positive control: sheet1.xml is nearly full (`99,900` inline bytes out of `stream=100,000`)
+    #    and sharedStrings.xml is nearly full (`99,900` bytes from two repeated 49,950-byte literals), leaving `< 100` residual bytes
+    #    on sheet1.xml, while `max_archive_entries=6` allows opening a fresh subsequent worksheet `sheet2.xml` (`100,000` bytes capacity)
+    #    whose first row references the 49,950-byte shared literal `6,000` times (`~300M` UTF-8 bytes > `200M` required)!
+    sh_49k0 = "S0_" + ("U" * 49_947)
+    sh_49k1 = "S1_" + ("V" * 49_947)
+    in_99k = "I0_" + ("W" * 99_800)
+    ws1_cells = [sh_49k0, sh_49k0, sh_49k0, sh_49k1, sh_49k1, sh_49k1, in_99k]
+    ws1_txt = "\t".join(ws1_cells)
+    xlsx_ws_trans_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": ws1_txt,
+        "blocks": [
+            {
+                "id": "b0",
+                "kind": "xlsx:row",
+                "text": ws1_txt,
+                "cells": ws1_cells,
+                "doc_text_range": {"start_byte": 0, "end_byte": len(ws1_txt)},
+                "loc": {"kind": "xlsx:locator", "part": "xl/worksheets/sheet1.xml", "sheet_index": 0, "sheet_name": "S1", "row_1based": 1},
+            }
+        ],
+    }
+    xlsx_ws_trans_rec: dict[str, object] = copy.deepcopy(ex6_rec_full)
+    xlsx_ws_trans_rec["input_bytes"] = 500_000
+    xlsx_ws_trans_rec["quality"] = copy.deepcopy(xlsx_ws_trans_doc["quality"])
+    xlsx_ws_trans_lim = copy.deepcopy(def_lim)
+    xlsx_ws_trans_lim["output_overflow"] = "truncate_partial"
+    xlsx_ws_trans_lim["budgets"]["max_archive_entries"] = 6  # type: ignore[index]
+    xlsx_ws_trans_lim["budgets"]["max_decoded_stream_bytes"] = 100_000  # type: ignore[index]
+    xlsx_ws_trans_lim["budgets"]["max_total_decoded_bytes"] = 350_000  # type: ignore[index]
+    xlsx_ws_trans_lim["budgets"]["max_output_bytes"] = len(ws1_txt) + 1 + 200_000_000  # type: ignore[index]
+    check_ok_bundle_semantics("xlsx-subsequent-worksheet-transition-trunc-ok", xlsx_ws_trans_rec, xlsx_ws_trans_doc, xlsx_ws_trans_lim)
 
     total_neg = SCHEMA_NEG_CONTROLS + SEMANTIC_NEG_CONTROLS
     print(
