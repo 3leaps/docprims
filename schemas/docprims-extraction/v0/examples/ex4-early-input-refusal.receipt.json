@@ -17,7 +17,7 @@
   "limits_profile": {
     "profile_id": "docprims:test-input1024",
     "revision": 1,
-    "effective_limits_jcs_sha256": "sha256:92e7392fe7e1d9e57c259ac2f79f2876860c3b7c3b5c33109dbc6ce07c6193ae"
+    "effective_limits_jcs_sha256": "sha256:140f19f4f7734889d0613d7f0c6f41dee32386098c44adef815acde1ee7226cb"
   },
   "security_posture": {
     "state": "uninspected"

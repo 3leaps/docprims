@@ -18,7 +18,7 @@
   "limits_profile": {
     "profile_id": "docprims:test-cap50-refuse",
     "revision": 1,
-    "effective_limits_jcs_sha256": "sha256:f294485fc093580f073069ddeca2987ba99cc02ce3785aac01e89e33585c7019"
+    "effective_limits_jcs_sha256": "sha256:14b48d88afe73c76a721d33eb45854bf5f0d4f192c06d560cf8c7ba10f5d4670"
   },
   "security_posture": {
     "state": "encrypted",

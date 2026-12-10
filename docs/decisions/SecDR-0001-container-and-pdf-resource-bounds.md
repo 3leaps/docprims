@@ -15,34 +15,39 @@
 Untrusted documents from uploads, crawls, email attachments, or adversarial corpora exercising:
 - Decompression bombs in `FlateDecode`, `LZWDecode`, multi-stage chained PDF stream filters, or lying OOXML ZIP local-file headers.
 - XML `DOCTYPE` internal-subset entity expansion (billion-laughs) or deeply nested XML/HTML element spines.
-- Cyclic or deeply nested PDF indirect object graphs (`/Pages` parent/kids cycles, `/Prev` xref offset loops, recursive Form XObjects, nested arrays/dictionaries).
-- Broken xref tables engineered to trigger quadratic fallback rescans, or content streams executing millions of operators across Form XObjects.
+- Cyclic or diamond-DAG PDF indirect object graphs (`/Pages` parent/kids cycles or shared-subgraph amplification, `/Prev` xref offset loops, recursive Form XObjects, nested arrays/dictionaries).
+- Broken xref tables engineered to trigger quadratic fallback rescans, content streams executing millions of operators across Form XObjects, or huge glyph operands / multi-scalar CMap expansions exhausting memory prior to output admission.
 - Malformed `/ToUnicode` CMaps (including unpaired UTF-16 surrogates), extreme transformation matrices triggering integer overflow, or encrypted files with empty owner passwords and non-empty user passwords.
 
 ## Decision
 
-1. **Named 14-Budget `LimitsProfile` (`limits.schema.json`)**:
+1. **Named 16-Budget `LimitsProfile` (`limits.schema.json`)**:
    Every extraction call binds an explicit `LimitsProfile` enforced with checked arithmetic:
-   - Envelope & Output: `max_input_bytes`, `max_output_bytes` (bounding `utf8_len(document.text)` alongside schema caps on locator strings and `cells` length), `max_blocks` (containers + leaves), `max_pages`.
-   - Decompression & Filter Chains (measured on **actual decompressed output bytes at every filter stage**, with chunk-size-independent logical threshold precedence): `max_decoded_stream_bytes` (every stage of a single stream or ZIP part), `max_total_decoded_bytes` (call-wide aggregate), `max_decompression_ratio` (`D > C * ratio` once `D > decompression_ratio_grace_bytes`, refusing `C == 0` past grace), `max_archive_entries`.
-   - Iterative Graph, XML Depth & Call-Wide Execution:
+   - Envelope & Output: `max_input_bytes`, `max_output_bytes` (bounding `utf8_len(document.text)` alongside UTF-8 byte caps `loc.part <= 512`, `loc.sheet_name <= 256`, and `cells <= 16384` where `xlsx:row` `text == "\t".join(cells)`), `max_blocks` (containers + leaves), `max_pages`.
+   - Decompression & Sequential Filter Chains:
+     - `max_filter_chain_length` (caps filter stages per stream, default `4`).
+     - Stages execute sequentially (`1..K`), retaining at most two bounded stage buffers at once and charging **every stage's emitted bytes** to both `max_decoded_stream_bytes` (per stage) and the call-wide `max_total_decoded_bytes` counter, while evaluating `max_decompression_ratio` (`d > C_0 * ratio` past `decompression_ratio_grace_bytes`) against the raw compressed stream length `C_0` with chunk-independent threshold precedence.
+     - `max_archive_entries` bounds OOXML ZIP directory entries.
+   - Iterative Graph, Global `/Pages` Uniqueness, XML Depth & Call-Wide Glyph/Operator Caps:
      - `max_objects` (registered indirect PDF objects).
-     - `max_object_depth` (enforced iteratively with explicit depth counters on PDF arrays/dicts, `/Pages` trees, XML element nesting, and HTML element nesting — never via unbounded call-stack recursion).
+     - `max_object_depth` (enforced iteratively with explicit depth counters on PDF arrays/dicts, `/Pages` trees, XML element nesting, and HTML element nesting).
+     - Global `/Pages` visited-node uniqueness: `/Pages` enumeration tracks all visited `/Pages` and `/Page` object IDs globally (rejecting both back-edge cycles and diamond/shared-subgraph reuse with `malformed: cyclic_object_graph` in `O(max_objects)` work).
      - `max_xobject_depth` (Form XObject invocation stack; back-edges fail with `malformed: cyclic_object_graph`).
-     - `max_content_operators` (single **call-wide** monotonic counter across all page content streams and invoked Form XObjects).
+     - `max_content_operators` (single call-wide monotonic counter across all page streams and invoked Form XObjects).
+     - `max_positioned_glyphs` (single call-wide pre-grouping counter across all glyph codes evaluated in `Tj`/`'`/`"`/`TJ`, paired with a hard `<= 32` scalar-per-glyph CMap expansion cap).
      - `max_recovery_scan_bytes` (at most **one linear pass** over at most `max_recovery_scan_bytes` from EOF on broken xrefs; revisited `/Prev` or `startxref` byte offsets fail immediately with `malformed: cyclic_object_graph`).
 2. **Fail-Closed Structural Budgets vs Explicit `output_overflow` Policy**:
-   - All 10 structural, archive, decompression, and operator budgets **always** fail closed with `Refusal { kind: "limit_exceeded", code: "<budget_name>", budget }` (omitting implementation-dependent `observed` counts so refusals remain byte-identical across trees).
-   - Output budgets (`max_pages`, `max_blocks`, `max_output_bytes`) default to `output_overflow: "refuse"` (fail closed) and support opt-in `output_overflow: "truncate_partial"` (stopping content execution immediately on block/page boundaries without empty blocks and merging `"limit_truncated"` into sorted `quality.reasons` and `coverage-attestation/v0` `gaps`).
-3. **Strict User-Password-Only PDF Security Posture & Three-State Receipt**:
-   - Standard security handler (`/Filter /Standard`, revisions R2–R6 including ISO 32000-2 `/V 5 /R 6` AES-256) runs **exclusively the user-password authentication procedure** against the empty byte string `""` (never attempting owner-password recovery, which would erroneously decrypt user-locked files whose owner password happens to be empty) and refuses inconsistent `/V`, `/R`, `/Length`, or `/CF` combinations.
-   - `receipt.security_posture` explicitly distinguishes `state: "uninspected"` (Phase 1–4 refusals prior to encryption header parse), `state: "unencrypted"`, and `state: "encrypted"` (requiring `empty_user_password: true`, `handler`, `revision`, and `permissions_mask` whenever `outcome == "ok"`).
-4. **DOCTYPE / Entity Prohibition, Skipped Image Codecs & Zero Active Content**:
-   - In XML and OOXML, **every** `<!DOCTYPE` and `<!ENTITY` declaration (internal or external subset) is rejected immediately with `malformed: invalid_xml` before expansion.
-   - Image-only compression filters (`DCTDecode`, `JPXDecode`, `JBIG2Decode`, `CCITTFaxDecode`) are never decoded during text extraction; painted image operations (`Do` on `/Subtype /Image` and inline `BI..ID..EI`) are counted for `image_count` without invoking image codec attack surface.
-   - Embedded JavaScript (`/JS`, `/JavaScript`), external URI actions, and remote references are never evaluated or fetched.
+   - All 13 structural, archive, decompression, filter-chain, operator, and glyph budgets **always** fail closed with `Refusal { kind: "limit_exceeded", code: "<budget_name>", budget }`.
+   - Output budgets (`max_pages`, `max_blocks`, `max_output_bytes`) default to `output_overflow: "refuse"` and support opt-in `output_overflow: "truncate_partial"`.
+3. **Strict User-Password-Only PDF Security Posture & Restricted Encrypted Success**:
+   - PDF `/Filter /Standard` (revisions R2–R6) runs **exclusively the user-password authentication procedure** against `""` (never attempting owner-password recovery) and refuses inconsistent `/V`, `/R`, `/Length`, or `/CF` combinations.
+   - `receipt.schema.json` restricts `outcome: "ok"` with `security_posture.state: "encrypted"` strictly to `format.kind == "pdf"`, `handler == "standard"`, `revision in {2,3,4,5,6}`, and `empty_user_password == true`.
+4. **Strict Offset-0 PDF Header, DOCTYPE Prohibition & Skipped Image Codecs**:
+   - PDF inputs must begin with `%PDF-` at byte offset `0` (leading junk refuses with `malformed: invalid_pdf_header`).
+   - In XML and OOXML, every `<!DOCTYPE` and `<!ENTITY` declaration (internal or external subset) is rejected immediately with `malformed: invalid_xml` before expansion.
+   - Image-only filters (`DCTDecode`, `JPXDecode`, `JBIG2Decode`, `CCITTFaxDecode`), active content (`/JS`), and remote references are never decoded, executed, or fetched.
 5. **Deterministic 5-Phase Refusal Precedence**:
-   - Simultaneous violations evaluate in the fixed 5-phase order specified in [`docs/spec/text-assembly-v0.md` §5.5](../spec/text-assembly-v0.md) so Go and Rust emit identical `Refusal` payloads on multi-fault hostile inputs.
+   - Simultaneous violations evaluate in the fixed 5-phase order specified in [`docs/spec/text-assembly-v0.md` §5.3](../spec/text-assembly-v0.md).
 
 ## Consequences
 

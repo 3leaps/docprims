@@ -18,7 +18,7 @@
   "limits_profile": {
     "profile_id": "docprims:test-cap0-truncate",
     "revision": 1,
-    "effective_limits_jcs_sha256": "sha256:541a57402e9a99b8a912635eb489bb01b5b7a8aed15ddaad6c23c00266d30c1f"
+    "effective_limits_jcs_sha256": "sha256:e44e03e9dd6c551b5b4ebed2f40ccaab70ebb167f1591321ceb629701c2ff909"
   },
   "security_posture": {
     "state": "unencrypted"

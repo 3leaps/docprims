@@ -111,14 +111,14 @@
     {
       "oneOf": [
         {
-          "properties": {
-            "outcome": {
-              "const": "ok"
-            },
-            "refusal": false,
-            "security_posture": {
-              "oneOf": [
-                {
+          "oneOf": [
+            {
+              "properties": {
+                "outcome": {
+                  "const": "ok"
+                },
+                "refusal": false,
+                "security_posture": {
                   "properties": {
                     "state": {
                       "const": "unencrypted"
@@ -127,11 +127,51 @@
                   "required": [
                     "state"
                   ]
+                }
+              },
+              "required": [
+                "outcome",
+                "document_jcs_sha256",
+                "quality"
+              ]
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "const": "ok"
                 },
-                {
+                "refusal": false,
+                "format": {
+                  "properties": {
+                    "family": {
+                      "const": "pdf"
+                    },
+                    "kind": {
+                      "const": "pdf"
+                    }
+                  },
+                  "required": [
+                    "family",
+                    "kind"
+                  ]
+                },
+                "security_posture": {
                   "properties": {
                     "state": {
                       "const": "encrypted"
+                    },
+                    "handler": {
+                      "const": "standard"
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "enum": [
+                        2,
+                        3,
+                        4,
+                        5,
+                        6
+                      ]
                     },
                     "empty_user_password": {
                       "const": true
@@ -145,13 +185,13 @@
                     "permissions_mask"
                   ]
                 }
+              },
+              "required": [
+                "outcome",
+                "document_jcs_sha256",
+                "quality"
               ]
             }
-          },
-          "required": [
-            "outcome",
-            "document_jcs_sha256",
-            "quality"
           ]
         },
         {
@@ -391,7 +431,6 @@
             "enum": [
               "image_only_pages",
               "limit_truncated",
-              "skipped_encrypted_parts",
               "uncertain_reading_order",
               "undecodable_glyphs"
             ]

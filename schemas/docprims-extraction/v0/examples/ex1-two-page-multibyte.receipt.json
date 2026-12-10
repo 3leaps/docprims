@@ -18,7 +18,7 @@
   "limits_profile": {
     "profile_id": "docprims:default",
     "revision": 1,
-    "effective_limits_jcs_sha256": "sha256:918c1c86929d4db6258e8ca31999b45896a5e3c99ae3d8b0096bc35d70821b9a"
+    "effective_limits_jcs_sha256": "sha256:ddaa833537af163ffec94081273cff8d9e15d0a36c520562d0a819cf32cd4107"
   },
   "security_posture": {
     "state": "encrypted",

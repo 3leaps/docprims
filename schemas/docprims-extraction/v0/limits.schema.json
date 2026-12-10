@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "contract:docprims-extraction/v0/limits.schema.json",
   "title": "docprims Extraction Limits Profile",
-  "description": "Named, versioned resource-limit profile governing container, stream, object-graph, and output budgets across Go and Rust trees.",
+  "description": "Named, versioned resource-limit profile governing container, stream, filter-chain, object-graph, glyph-work, and output budgets across Go and Rust trees.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -28,7 +28,7 @@
     },
     "output_overflow": {
       "type": "string",
-      "description": "Behavior when max_output_bytes, max_blocks, or max_pages is exceeded. Structural and decompression budgets always fail closed with limit_exceeded.",
+      "description": "Behavior when max_output_bytes, max_blocks, or max_pages is exceeded. Structural, decompression, filter-chain, and glyph budgets always fail closed with limit_exceeded.",
       "enum": [
         "refuse",
         "truncate_partial"
@@ -47,10 +47,12 @@
         "max_total_decoded_bytes",
         "max_decompression_ratio",
         "decompression_ratio_grace_bytes",
+        "max_filter_chain_length",
         "max_objects",
         "max_object_depth",
         "max_xobject_depth",
         "max_content_operators",
+        "max_positioned_glyphs",
         "max_recovery_scan_bytes"
       ],
       "properties": {
@@ -81,6 +83,9 @@
         "decompression_ratio_grace_bytes": {
           "$ref": "#/$defs/non_negative_safe_int"
         },
+        "max_filter_chain_length": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
         "max_objects": {
           "$ref": "#/$defs/positive_safe_int"
         },
@@ -91,6 +96,9 @@
           "$ref": "#/$defs/positive_safe_int"
         },
         "max_content_operators": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "max_positioned_glyphs": {
           "$ref": "#/$defs/positive_safe_int"
         },
         "max_recovery_scan_bytes": {

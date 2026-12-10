@@ -47,6 +47,7 @@
               "format_disabled",
               "format_not_implemented_in_tree",
               "unsupported_pdf_filter",
+              "unsupported_pdf_writing_mode",
               "unsupported_security_handler"
             ]
           },
@@ -106,10 +107,12 @@
               "max_decoded_stream_bytes",
               "max_total_decoded_bytes",
               "max_decompression_ratio",
+              "max_filter_chain_length",
               "max_objects",
               "max_object_depth",
               "max_xobject_depth",
               "max_content_operators",
+              "max_positioned_glyphs",
               "max_recovery_scan_bytes"
             ]
           }
@@ -134,6 +137,7 @@
               "invalid_utf8",
               "invalid_zip",
               "missing_required_part",
+              "invalid_ooxml_part_name",
               "invalid_xml",
               "invalid_pdf_header",
               "invalid_pdf_xref",
