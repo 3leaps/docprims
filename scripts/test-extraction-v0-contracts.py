@@ -8,7 +8,8 @@ import copy
 import hashlib
 import heapq
 import json
-from html.parser import HTMLParser
+from dataclasses import dataclass, field
+import html.entities
 import os
 from pathlib import Path
 import re
@@ -782,7 +783,2073 @@ def check_xml_depth_1based(xml_text: str, max_object_depth: int) -> int:
     return max_seen
 
 
-HTML_CANDIDATE_BLOCK_KINDS: dict[str, str] = {
+HTML5_ENTITIES = html.entities.html5
+MAX_ENTITY_LEN = max(len(k) for k in HTML5_ENTITIES)
+
+
+def ascii_lower_ch(ch: str) -> str:
+    o = ord(ch)
+    return chr(o + 32) if 65 <= o <= 90 else ch
+
+
+def ascii_lower(s: str) -> str:
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in s)
+
+
+def is_ascii_alpha(ch: str) -> bool:
+    o = ord(ch)
+    return (65 <= o <= 90) or (97 <= o <= 122)
+
+
+def is_ascii_alnum(ch: str) -> bool:
+    o = ord(ch)
+    return (48 <= o <= 57) or (65 <= o <= 90) or (97 <= o <= 122)
+
+
+def decode_numeric_ref(cp: int) -> str:
+    if cp == 0 or cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+        return "\ufffd"
+    if 0x80 <= cp <= 0x9F:
+        try:
+            return bytes([cp]).decode("cp1252")
+        except UnicodeDecodeError:
+            return chr(cp)
+    return chr(cp)
+
+
+def consume_charref(src: str, pos: int, in_attr: bool) -> tuple[str, int]:
+    """Consume character reference starting at src[pos] == '&'."""
+    n = len(src)
+    if pos + 1 >= n or src[pos + 1] in ("\t", "\n", "\f", " ", "<", "&"):
+        return "&", pos + 1
+    if src[pos + 1] == "#":
+        j = pos + 2
+        is_hex = False
+        if j < n and src[j] in ("x", "X"):
+            is_hex = True
+            j += 1
+        start_digits = j
+        if is_hex:
+            while j < n and (src[j].isdigit() or ("a" <= src[j] <= "f") or ("A" <= src[j] <= "F")):
+                j += 1
+        else:
+            while j < n and src[j].isdigit():
+                j += 1
+        if j == start_digits:
+            return src[pos:j], j
+        raw_digits = src[start_digits:j]
+        cp = int(raw_digits, 16 if is_hex else 10)
+        if j < n and src[j] == ";":
+            j += 1
+        return decode_numeric_ref(cp), j
+
+    max_end = min(n, pos + 1 + MAX_ENTITY_LEN)
+    matched_key = ""
+    for end_idx in range(max_end, pos + 1, -1):
+        cand = src[pos + 1 : end_idx]
+        if cand in HTML5_ENTITIES:
+            matched_key = cand
+            break
+    if not matched_key:
+        return "&", pos + 1
+    after = pos + 1 + len(matched_key)
+    if in_attr and not matched_key.endswith(";") and after < n and (src[after] == "=" or is_ascii_alnum(src[after])):
+        return "&", pos + 1
+    return HTML5_ENTITIES[matched_key], after
+
+
+@dataclass
+class TagTok:
+    is_end: bool
+    name: str
+    self_closing: bool = False
+    attrs: list[tuple[str, str]] = field(default_factory=list)
+
+    def attr_dict(self) -> dict[str, str]:
+        return dict(self.attrs)
+
+
+@dataclass
+class DomNode:
+    nid: int
+    kind: str  # "doc", "frag", "el", "text", "comment"
+    name: str = ""
+    ns: str = "html"
+    attrs: list[tuple[str, str]] = field(default_factory=list)
+    parent: DomNode | None = None
+    children: list[DomNode] = field(default_factory=list)
+    template_frag: DomNode | None = None
+
+
+def parse_tag_tail(src: str, pos: int, is_end: bool, initial_name: str) -> tuple[TagTok | None, int]:
+    """Parse remaining tag name (if pos is still in name) or attributes starting at pos.
+    Returns (None, len(src)) if EOF is reached inside the tag before '>'."""
+    n = len(src)
+    attrs: list[tuple[str, str]] = []
+    seen_attr_names: set[str] = set()
+    self_closing = False
+
+    while pos < n:
+        while pos < n and src[pos] in ("\t", "\n", "\f", " "):
+            pos += 1
+        if pos >= n:
+            return None, n
+        ch = src[pos]
+        if ch == ">":
+            return TagTok(is_end=is_end, name=initial_name, self_closing=self_closing, attrs=attrs), pos + 1
+        if ch == "/":
+            pos += 1
+            if pos >= n:
+                return None, n
+            if src[pos] == ">":
+                return TagTok(is_end=is_end, name=initial_name, self_closing=True, attrs=attrs), pos + 1
+            continue
+
+        # Attribute name (note: leading '=' is part of attr name when unexpected)
+        aname_chars: list[str] = [ascii_lower_ch(ch)]
+        pos += 1
+        while pos < n and src[pos] not in ("\t", "\n", "\f", " ", "/", ">", "="):
+            aname_chars.append(ascii_lower_ch(src[pos]))
+            pos += 1
+        if pos >= n:
+            return None, n
+        aname = "".join(aname_chars)
+
+        while pos < n and src[pos] in ("\t", "\n", "\f", " "):
+            pos += 1
+        if pos >= n:
+            return None, n
+        aval = ""
+        if src[pos] == "=":
+            pos += 1
+            while pos < n and src[pos] in ("\t", "\n", "\f", " "):
+                pos += 1
+            if pos >= n:
+                return None, n
+            q = src[pos]
+            if q in ('"', "'"):
+                pos += 1
+                vchars: list[str] = []
+                while pos < n and src[pos] != q:
+                    if src[pos] == "&":
+                        dec, pos = consume_charref(src, pos, True)
+                        vchars.append(dec)
+                    else:
+                        vchars.append(src[pos])
+                        pos += 1
+                if pos >= n:
+                    return None, n
+                pos += 1  # consume closing quote
+                aval = "".join(vchars)
+            elif q == ">":
+                if not is_end and aname not in seen_attr_names:
+                    seen_attr_names.add(aname)
+                    attrs.append((aname, ""))
+                return TagTok(is_end=is_end, name=initial_name, self_closing=self_closing, attrs=attrs), pos + 1
+            else:
+                vchars = []
+                while pos < n and src[pos] not in ("\t", "\n", "\f", " ", ">"):
+                    if src[pos] == "&":
+                        dec, pos = consume_charref(src, pos, True)
+                        vchars.append(dec)
+                    else:
+                        vchars.append(src[pos])
+                        pos += 1
+                if pos >= n:
+                    return None, n
+                aval = "".join(vchars)
+
+        if not is_end and aname not in seen_attr_names:
+            seen_attr_names.add(aname)
+            attrs.append((aname, aval))
+
+    return None, n
+
+
+def parse_doctype(src: str, pos: int) -> tuple[tuple[str | None, str | None, str | None, bool], int]:
+    """Parse DOCTYPE after '<!DOCTYPE' (pos right after 'DOCTYPE')."""
+    n = len(src)
+    if pos >= n:
+        return (None, None, None, True), n
+    force_quirks = False
+    while pos < n and src[pos] in ("\t", "\n", "\f", " "):
+        pos += 1
+    if pos >= n:
+        return (None, None, None, True), n
+    if src[pos] == ">":
+        return (None, None, None, True), pos + 1
+
+    name_chars: list[str] = []
+    while pos < n and src[pos] not in ("\t", "\n", "\f", " ", ">"):
+        name_chars.append(ascii_lower_ch(src[pos]))
+        pos += 1
+    dt_name = "".join(name_chars)
+    if pos >= n:
+        return (dt_name, None, None, True), n
+    if src[pos] == ">":
+        return (dt_name, None, None, False), pos + 1
+
+    while pos < n and src[pos] in ("\t", "\n", "\f", " "):
+        pos += 1
+    if pos >= n:
+        return (dt_name, None, None, True), n
+    if src[pos] == ">":
+        return (dt_name, None, None, False), pos + 1
+
+    pub_id: str | None = None
+    sys_id: str | None = None
+
+    def read_quoted_id(idx: int) -> tuple[str | None, bool, int]:
+        while idx < n and src[idx] in ("\t", "\n", "\f", " "):
+            idx += 1
+        if idx >= n:
+            return None, True, n
+        if src[idx] == ">":
+            return None, True, idx + 1
+        if src[idx] not in ('"', "'"):
+            # Bogus doctype
+            end_g = src.find(">", idx)
+            return None, True, (n if end_g == -1 else end_g + 1)
+        qt = src[idx]
+        idx += 1
+        start_q = idx
+        while idx < n and src[idx] not in (qt, ">"):
+            idx += 1
+        if idx >= n:
+            return src[start_q:idx], True, n
+        if src[idx] == ">":
+            return src[start_q:idx], True, idx + 1
+        val = src[start_q:idx]
+        idx += 1
+        return val, False, idx
+
+    kw = ascii_lower(src[pos : pos + 6])
+    if kw == "public":
+        pub_id, fq, pos = read_quoted_id(pos + 6)
+        if fq:
+            return (dt_name, pub_id, None, True), pos
+        while pos < n and src[pos] in ("\t", "\n", "\f", " "):
+            pos += 1
+        if pos >= n:
+            return (dt_name, pub_id, None, True), n
+        if src[pos] == ">":
+            return (dt_name, pub_id, None, False), pos + 1
+        if src[pos] in ('"', "'"):
+            sys_id, fq2, pos = read_quoted_id(pos)
+            if fq2:
+                return (dt_name, pub_id, sys_id, True), pos
+        else:
+            end_g = src.find(">", pos)
+            return (dt_name, pub_id, None, True), (n if end_g == -1 else end_g + 1)
+    elif kw == "system":
+        sys_id, fq, pos = read_quoted_id(pos + 6)
+        if fq:
+            return (dt_name, None, sys_id, True), pos
+    else:
+        end_g = src.find(">", pos)
+        return (dt_name, None, None, True), (n if end_g == -1 else end_g + 1)
+
+    while pos < n and src[pos] in ("\t", "\n", "\f", " "):
+        pos += 1
+    if pos >= n:
+        return (dt_name, pub_id, sys_id, True), n
+    if src[pos] == ">":
+        return (dt_name, pub_id, sys_id, force_quirks), pos + 1
+    end_g = src.find(">", pos)
+    return (dt_name, pub_id, sys_id, True), (n if end_g == -1 else end_g + 1)
+
+
+def parse_comment(src: str, pos: int) -> tuple[str, int]:
+    """Parse HTML comment starting right after '<!--'."""
+    n = len(src)
+    if pos < n and src[pos] == ">":
+        return "", pos + 1
+    if pos + 1 < n and src[pos : pos + 2] == "->":
+        return "", pos + 2
+    chars: list[str] = []
+    while pos < n:
+        if src.startswith("-->", pos):
+            return "".join(chars), pos + 3
+        if src.startswith("--!>", pos):
+            return "".join(chars), pos + 4
+        chars.append(src[pos])
+        pos += 1
+    return "".join(chars), n
+
+
+VOID_ELEMENTS = frozenset(
+    {"area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr"}
+)
+HEADING_ELEMENTS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+FORMATTING_ELEMENTS = frozenset({"a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"})
+HTML_DEFAULT_SCOPE = frozenset({"applet", "caption", "html", "table", "td", "th", "marquee", "object", "template"})
+TABLE_SCOPE = frozenset({"html", "table", "template"})
+CURSORY_IMPLIED = frozenset({"dd", "dt", "li", "option", "optgroup", "p", "rb", "rp", "rt", "rtc"})
+THOROUGH_IMPLIED = CURSORY_IMPLIED | frozenset({"caption", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"})
+SPECIAL_HTML_TAGS = frozenset(
+    {
+        "address", "applet", "area", "article", "aside", "base", "basefont", "bgsound", "blockquote", "body",
+        "br", "button", "caption", "center", "col", "colgroup", "dd", "details", "dir", "div", "dl", "dt", "embed",
+        "fieldset", "figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5",
+        "h6", "head", "header", "hgroup", "hr", "html", "iframe", "img", "input", "isindex", "li", "link",
+        "listing", "main", "marquee", "menu", "meta", "nav", "noembed", "noframes", "noscript",
+        "object", "ol", "p", "param", "plaintext", "pre", "script", "section", "select", "source", "style",
+        "summary", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title", "tr", "track",
+        "ul", "wbr", "xmp",
+    }
+)
+P_CLOSING_BLOCKS = frozenset(
+    {
+        "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl",
+        "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol",
+        "p", "search", "section", "summary", "ul",
+    }
+)
+GENERIC_END_BLOCKS = frozenset(
+    {
+        "address", "article", "aside", "blockquote", "button", "center", "details", "dialog", "dir", "div",
+        "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "listing", "main", "menu",
+        "nav", "ol", "pre", "search", "section", "summary", "ul",
+    }
+)
+FOREIGN_BREAKOUT_TAGS = frozenset(
+    {
+        "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed",
+        "h1", "h2", "h3", "h4", "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta",
+        "nobr", "ol", "p", "pre", "ruby", "s", "small", "span", "strong", "strike", "sub", "sup",
+        "table", "tt", "u", "ul", "var",
+    }
+)
+MATHML_TEXT_INT = frozenset({"mi", "mo", "mn", "ms", "mtext"})
+SVG_HTML_INT = frozenset({"foreignobject", "foreignObject", "desc", "title"})
+
+
+class Html5DocumentParser:
+    def __init__(self) -> None:
+        self._next_id = 1
+        self.doc = self._make_node("doc")
+        self.mode = "initial"
+        self.orig_mode: str | None = None
+        self.template_modes: list[str] = []
+        self.open_elems: list[DomNode] = []
+        self.active_fmt: list[tuple[DomNode, TagTok] | None] = []  # None == Marker
+        self.head_elem: DomNode | None = None
+        self.form_elem: DomNode | None = None
+        self.frameset_ok = True
+        self.quirks = False
+        self.ignore_lf = False
+        self.foster_parenting = False
+        self.pending_table_text: list[str] = []
+        self.tok_state = "DATA"
+        self.last_start_tag = ""
+
+    def _make_node(self, kind: str, name: str = "", ns: str = "html", attrs: list[tuple[str, str]] | None = None) -> DomNode:
+        nid = self._next_id
+        self._next_id += 1
+        node = DomNode(nid=nid, kind=kind, name=name, ns=ns, attrs=list(attrs) if attrs else [])
+        if kind == "el" and ns == "html" and name == "template":
+            frag = DomNode(nid=self._next_id, kind="frag")
+            self._next_id += 1
+            frag.parent = node
+            node.children.append(frag)
+            node.template_frag = frag
+        return node
+
+    def _is_special(self, node: DomNode) -> bool:
+        if node.ns == "html":
+            return node.name in SPECIAL_HTML_TAGS
+        if node.ns == "mathml":
+            return node.name in MATHML_TEXT_INT or node.name == "annotation-xml"
+        if node.ns == "svg":
+            return node.name in SVG_HTML_INT
+        return False
+
+    def _is_default_scope_barrier(self, node: DomNode) -> bool:
+        if node.ns == "html":
+            return node.name in HTML_DEFAULT_SCOPE
+        if node.ns == "mathml":
+            return node.name in MATHML_TEXT_INT or node.name == "annotation-xml"
+        if node.ns == "svg":
+            return node.name in SVG_HTML_INT
+        return False
+
+    def _is_mathml_ann_html_int(self, node: DomNode) -> bool:
+        if node.ns == "mathml" and node.name == "annotation-xml":
+            enc = ascii_lower(dict(node.attrs).get("encoding", ""))
+            return enc in ("text/html", "application/xhtml+xml")
+        return False
+
+    def adjusted_not_html_ns(self) -> bool:
+        return bool(self.open_elems) and self.open_elems[-1].ns != "html"
+
+    def _in_scope(self, target_name: str, mode: str = "default") -> bool:
+        for node in reversed(self.open_elems):
+            if node.ns == "html" and node.name == target_name:
+                return True
+            if mode == "select":
+                if not (node.ns == "html" and node.name in ("optgroup", "option")):
+                    return False
+            elif mode == "table":
+                if node.ns == "html" and node.name in TABLE_SCOPE:
+                    return False
+            elif mode == "list":
+                if self._is_default_scope_barrier(node) or (node.ns == "html" and node.name in ("ol", "ul")):
+                    return False
+            elif mode == "button":
+                if self._is_default_scope_barrier(node) or (node.ns == "html" and node.name == "button"):
+                    return False
+            else:
+                if self._is_default_scope_barrier(node):
+                    return False
+        return False
+
+    def _in_scope_node(self, target: DomNode) -> bool:
+        for node in reversed(self.open_elems):
+            if node is target:
+                return True
+            if self._is_default_scope_barrier(node):
+                return False
+        return False
+
+    def _any_heading_in_scope(self) -> bool:
+        for node in reversed(self.open_elems):
+            if node.ns == "html" and node.name in HEADING_ELEMENTS:
+                return True
+            if self._is_default_scope_barrier(node):
+                return False
+        return False
+
+    def _in_open_html(self, name: str) -> bool:
+        return any(n.ns == "html" and n.name == name for n in self.open_elems)
+
+    def _cur(self) -> DomNode:
+        return self.open_elems[-1]
+
+    def _cur_is_html(self, name: str) -> bool:
+        return bool(self.open_elems) and self.open_elems[-1].ns == "html" and self.open_elems[-1].name == name
+
+    def _append_child(self, parent: DomNode, child: DomNode) -> None:
+        if child.parent is not None:
+            child.parent.children = [c for c in child.parent.children if c is not child]
+        if child.kind == "text" and parent.children and parent.children[-1].kind == "text":
+            parent.children[-1].name += child.name
+            return
+        child.parent = parent
+        parent.children.append(child)
+
+    def _insert_before(self, parent: DomNode, sibling: DomNode, child: DomNode) -> None:
+        if child.parent is not None:
+            child.parent.children = [c for c in child.parent.children if c is not child]
+        idx = next(i for i, c in enumerate(parent.children) if c is sibling)
+        if child.kind == "text" and idx > 0 and parent.children[idx - 1].kind == "text":
+            parent.children[idx - 1].name += child.name
+            return
+        child.parent = parent
+        parent.children.insert(idx, child)
+
+    def _insert_appropriately(self, child: DomNode, override_target: DomNode | None = None) -> None:
+        target = override_target if override_target is not None else self._cur()
+        if self.foster_parenting and target.ns == "html" and target.name in ("table", "tbody", "tfoot", "thead", "tr"):
+            for i in range(len(self.open_elems) - 1, -1, -1):
+                el = self.open_elems[i]
+                if el.ns == "html" and el.name == "template":
+                    assert el.template_frag is not None
+                    self._append_child(el.template_frag, child)
+                    return
+                if el.ns == "html" and el.name == "table":
+                    if el.parent is not None:
+                        self._insert_before(el.parent, el, child)
+                    else:
+                        self._append_child(self.open_elems[i - 1], child)
+                    return
+            self._append_child(self.open_elems[0], child)
+            return
+        if target.ns == "html" and target.name == "template" and target.template_frag is not None:
+            self._append_child(target.template_frag, child)
+        else:
+            self._append_child(target, child)
+
+    def _insert_html_el(self, tag: TagTok, push: bool = True, ns: str = "html") -> DomNode:
+        el = self._make_node("el", name=tag.name, ns=ns, attrs=tag.attrs)
+        self._insert_appropriately(el)
+        if push:
+            self.open_elems.append(el)
+        return el
+
+    def _append_text(self, text: str) -> None:
+        if not text:
+            return
+        tnode = self._make_node("text", name=text)
+        self._insert_appropriately(tnode)
+
+    def _append_comment(self, text: str, parent: DomNode | None = None) -> None:
+        cnode = self._make_node("comment", name=text)
+        if parent is not None:
+            self._append_child(parent, cnode)
+        else:
+            self._insert_appropriately(cnode)
+
+    def _gen_implied(self, thorough: bool = False, except_html: str | None = None) -> None:
+        tset = THOROUGH_IMPLIED if thorough else CURSORY_IMPLIED
+        while self.open_elems:
+            top = self.open_elems[-1]
+            if top.ns == "html" and top.name in tset and top.name != except_html:
+                self.open_elems.pop()
+            else:
+                break
+
+    def _pop_until_html(self, names: set[str] | frozenset[str]) -> None:
+        while self.open_elems:
+            n = self.open_elems.pop()
+            if n.ns == "html" and n.name in names:
+                break
+
+    def _pop_until_current_html(self, names: set[str] | frozenset[str]) -> None:
+        while self.open_elems and not (self.open_elems[-1].ns == "html" and self.open_elems[-1].name in names):
+            self.open_elems.pop()
+
+    def _close_p_in_button_scope(self) -> None:
+        if self._in_scope("p", "button"):
+            self._gen_implied(except_html="p")
+            self._pop_until_html({"p"})
+
+    def _clear_fmt_to_marker(self) -> None:
+        while self.active_fmt:
+            entry = self.active_fmt.pop()
+            if entry is None:
+                break
+
+    def _push_fmt(self, el: DomNode, tag: TagTok) -> None:
+        # Noah's Ark clause: at most 3 equivalent active formatting elements since last marker
+        matches: list[int] = []
+        for idx in range(len(self.active_fmt) - 1, -1, -1):
+            ent = self.active_fmt[idx]
+            if ent is None:
+                break
+            _, old_t = ent
+            if old_t.name == tag.name and sorted(old_t.attrs) == sorted(tag.attrs):
+                matches.append(idx)
+        if len(matches) >= 3:
+            del self.active_fmt[matches[-1]]
+        self.active_fmt.append((el, tag))
+
+    def _reconstruct_fmt(self) -> None:
+        if not self.active_fmt:
+            return
+        last = self.active_fmt[-1]
+        if last is None or last[0] in self.open_elems:
+            return
+        idx = len(self.active_fmt) - 1
+        while idx > 0:
+            idx -= 1
+            prev = self.active_fmt[idx]
+            if prev is None or prev[0] in self.open_elems:
+                idx += 1
+                break
+        while idx < len(self.active_fmt):
+            ent = self.active_fmt[idx]
+            assert ent is not None
+            _, tag = ent
+            new_el = self._insert_html_el(tag, push=True)
+            self.active_fmt[idx] = (new_el, tag)
+            idx += 1
+
+    def _adoption_agency(self, subject: str) -> None:
+        if self._cur_is_html(subject) and not any(e is not None and e[0] is self._cur() for e in self.active_fmt):
+            self.open_elems.pop()
+            return
+        for _ in range(8):
+            fmt_idx = -1
+            for idx in range(len(self.active_fmt) - 1, -1, -1):
+                ent = self.active_fmt[idx]
+                if ent is None:
+                    break
+                if ent[1].name == subject:
+                    fmt_idx = idx
+                    break
+            if fmt_idx == -1:
+                self._any_other_end_in_body(subject)
+                return
+            fmt_el, fmt_tag = self.active_fmt[fmt_idx]  # type: ignore[misc]
+            if fmt_el not in self.open_elems:
+                del self.active_fmt[fmt_idx]
+                return
+            stack_idx = self.open_elems.index(fmt_el)
+            if not self._in_scope_node(fmt_el):
+                return
+            fb_idx = -1
+            for s_i in range(stack_idx + 1, len(self.open_elems)):
+                if self._is_special(self.open_elems[s_i]):
+                    fb_idx = s_i
+                    break
+            if fb_idx == -1:
+                del self.open_elems[stack_idx:]
+                del self.active_fmt[fmt_idx]
+                return
+            furthest_block = self.open_elems[fb_idx]
+            common_ancestor = self.open_elems[stack_idx - 1]
+            bookmark_after: DomNode | None = None  # None means replace fmt_el
+
+            node_idx = fb_idx
+            last_node = furthest_block
+            inner = 0
+            while True:
+                inner += 1
+                node_idx -= 1
+                node = self.open_elems[node_idx]
+                if node is fmt_el:
+                    break
+                af_pos = next((k for k, e in enumerate(self.active_fmt) if e is not None and e[0] is node), -1)
+                if inner > 3 and af_pos != -1:
+                    del self.active_fmt[af_pos]
+                    af_pos = -1
+                if af_pos == -1:
+                    del self.open_elems[node_idx]
+                    continue
+                _, n_tag = self.active_fmt[af_pos]  # type: ignore[misc]
+                new_el = self._make_node("el", name=n_tag.name, ns="html", attrs=n_tag.attrs)
+                self.open_elems[node_idx] = new_el
+                self.active_fmt[af_pos] = (new_el, n_tag)
+                node = new_el
+                if last_node is furthest_block:
+                    bookmark_after = node
+                self._append_child(node, last_node)
+                last_node = node
+
+            self._insert_appropriately(last_node, override_target=common_ancestor)
+            new_fmt_el = self._make_node("el", name=fmt_tag.name, ns="html", attrs=fmt_tag.attrs)
+            for ch in list(furthest_block.children):
+                self._append_child(new_fmt_el, ch)
+            self._append_child(furthest_block, new_fmt_el)
+
+            if bookmark_after is None:
+                rep_idx = next(k for k, e in enumerate(self.active_fmt) if e is not None and e[0] is fmt_el)
+                self.active_fmt[rep_idx] = (new_fmt_el, fmt_tag)
+            else:
+                ins_idx = next(k for k, e in enumerate(self.active_fmt) if e is not None and e[0] is bookmark_after) + 1
+                self.active_fmt.insert(ins_idx, (new_fmt_el, fmt_tag))
+                old_idx = next(k for k, e in enumerate(self.active_fmt) if e is not None and e[0] is fmt_el)
+                del self.active_fmt[old_idx]
+
+            self.open_elems.remove(fmt_el)
+            new_fb_idx = self.open_elems.index(furthest_block)
+            self.open_elems.insert(new_fb_idx + 1, new_fmt_el)
+
+    def _any_other_end_in_body(self, tname: str) -> None:
+        for idx in range(len(self.open_elems) - 1, -1, -1):
+            el = self.open_elems[idx]
+            if el.ns == "html" and el.name == tname:
+                self._gen_implied(except_html=tname)
+                del self.open_elems[idx:]
+                return
+            if self._is_special(el):
+                return
+
+    def _reset_insertion_mode(self) -> None:
+        for i in range(len(self.open_elems) - 1, -1, -1):
+            last = i == 0
+            el = self.open_elems[i]
+            if el.ns != "html":
+                continue
+            nm = el.name
+            if nm == "select":
+                for anc in reversed(self.open_elems[:i]):
+                    if anc.ns == "html" and anc.name == "template":
+                        self.mode = "in_select"
+                        return
+                    if anc.ns == "html" and anc.name == "table":
+                        self.mode = "in_select_in_table"
+                        return
+                self.mode = "in_select"
+                return
+            if nm in ("td", "th") and not last:
+                self.mode = "in_cell"
+                return
+            if nm == "tr":
+                self.mode = "in_row"
+                return
+            if nm in ("tbody", "thead", "tfoot"):
+                self.mode = "in_table_body"
+                return
+            if nm == "caption":
+                self.mode = "in_caption"
+                return
+            if nm == "colgroup":
+                self.mode = "in_colgroup"
+                return
+            if nm == "table":
+                self.mode = "in_table"
+                return
+            if nm == "template":
+                self.mode = self.template_modes[-1]
+                return
+            if nm == "head" and not last:
+                self.mode = "in_head"
+                return
+            if nm == "body":
+                self.mode = "in_body"
+                return
+            if nm == "frameset":
+                self.mode = "in_frameset"
+                return
+            if nm == "html":
+                self.mode = "before_head" if self.head_elem is None else "after_head"
+                return
+        self.mode = "in_body"
+
+    def _enter_raw(self, tag: TagTok, raw_state: str, push_el: bool = True) -> None:
+        if push_el:
+            self._insert_html_el(tag, push=True)
+        self.orig_mode = self.mode
+        self.mode = "text"
+        self.tok_state = raw_state
+
+    def _is_foreign_token(self, tok_kind: str, tok_val: object) -> bool:
+        if tok_kind == "eof" or not self.open_elems:
+            return False
+        cur = self.open_elems[-1]
+        if cur.ns == "html":
+            return False
+        if cur.ns == "mathml" and cur.name in MATHML_TEXT_INT:
+            if tok_kind == "chars":
+                return False
+            if tok_kind == "tag":
+                assert isinstance(tok_val, TagTok)
+                if not tok_val.is_end and tok_val.name not in ("mglyph", "malignmark"):
+                    return False
+        if cur.ns == "mathml" and cur.name == "annotation-xml":
+            if tok_kind == "tag" and isinstance(tok_val, TagTok) and not tok_val.is_end and tok_val.name == "svg":
+                return False
+            if self._is_mathml_ann_html_int(cur):
+                if tok_kind == "chars" or (tok_kind == "tag" and isinstance(tok_val, TagTok) and not tok_val.is_end):
+                    return False
+        if cur.ns == "svg" and cur.name in SVG_HTML_INT:
+            if tok_kind == "chars" or (tok_kind == "tag" and isinstance(tok_val, TagTok) and not tok_val.is_end):
+                return False
+        return True
+
+    def _step_foreign(self, tok_kind: str, tok_val: object) -> None:
+        if tok_kind == "chars":
+            s = str(tok_val)
+            if any(c not in ("\t", "\n", "\f", "\r", " ") for c in s):
+                self.frameset_ok = False
+            self._append_text(s)
+            return
+        if tok_kind == "comment":
+            self._append_comment(str(tok_val))
+            return
+        assert tok_kind == "tag" and isinstance(tok_val, TagTok)
+        tag = tok_val
+        if not tag.is_end:
+            font_break = tag.name == "font" and any(k in ("color", "face", "size") for k, _ in tag.attrs)
+            if tag.name in FOREIGN_BREAKOUT_TAGS or font_break:
+                while self.open_elems:
+                    top = self.open_elems[-1]
+                    if top.ns == "html" or (top.ns == "mathml" and top.name in MATHML_TEXT_INT) or (top.ns == "svg" and top.name in SVG_HTML_INT) or self._is_mathml_ann_html_int(top):
+                        break
+                    self.open_elems.pop()
+                self._dispatch_mode(self.mode, tok_kind, tag)
+                return
+            cur_ns = self.open_elems[-1].ns
+            adj_name = "foreignObject" if (cur_ns == "svg" and tag.name == "foreignobject") else tag.name
+            ftag = TagTok(is_end=False, name=adj_name, self_closing=tag.self_closing, attrs=tag.attrs)
+            self._insert_html_el(ftag, push=not tag.self_closing, ns=cur_ns)
+            return
+        if tag.name in ("br", "p"):
+            while self.open_elems:
+                top = self.open_elems[-1]
+                if top.ns == "html" or (top.ns == "mathml" and top.name in MATHML_TEXT_INT) or (top.ns == "svg" and top.name in SVG_HTML_INT) or self._is_mathml_ann_html_int(top):
+                    break
+                self.open_elems.pop()
+            self._dispatch_mode(self.mode, tok_kind, tag)
+            return
+        first = True
+        idx = len(self.open_elems) - 1
+        while idx > 0:
+            node = self.open_elems[idx]
+            if not first and node.ns == "html":
+                self._dispatch_mode(self.mode, tok_kind, tag)
+                return
+            if ascii_lower(node.name) == tag.name:
+                del self.open_elems[idx:]
+                return
+            first = False
+            idx -= 1
+
+    def _foster_in_body(self, tok_kind: str, tok_val: object) -> None:
+        prev = self.foster_parenting
+        self.foster_parenting = True
+        self._dispatch_mode("in_body", tok_kind, tok_val)
+        self.foster_parenting = prev
+
+    def _close_cell(self) -> None:
+        self._gen_implied()
+        self._pop_until_html({"td", "th"})
+        self._clear_fmt_to_marker()
+        self.mode = "in_row"
+
+    def process_token(self, tok_kind: str, tok_val: object) -> None:
+        if self.ignore_lf:
+            self.ignore_lf = False
+            if tok_kind == "chars":
+                s = str(tok_val)
+                if s.startswith("\n"):
+                    s = s[1:]
+                if not s:
+                    return
+                tok_val = s
+
+        if tok_kind == "doctype":
+            if self.mode == "initial":
+                dt_name, pub_id, sys_id, fq = tok_val  # type: ignore[misc]
+                if fq or dt_name != "html" or pub_id is not None or (sys_id is not None and sys_id != "about:legacy-compat"):
+                    # Accurate enough for html vs legacy quirks trigger; check standard HTML5 doctype
+                    if fq or dt_name != "html":
+                        self.quirks = True
+                    elif pub_id is not None:
+                        pl = ascii_lower(pub_id)
+                        if pl in ("-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html") or any(
+                            pl.startswith(px)
+                            for px in (
+                                "-//ietf//dtd html", "-//microsoft//dtd internet explorer", "-//netscape",
+                                "-//w3c//dtd html 3", "-//w3c//dtd html 4.0 transitional", "-//w3c//dtd html 4.0 frameset",
+                                "-//w3c//dtd w3 html", "-//webtechs//", "-//sun microsystems", "-//softquad", "-//spyglass",
+                            )
+                        ) or (sys_id is None and pl.startswith(("-//w3c//dtd html 4.01 transitional//", "-//w3c//dtd html 4.01 frameset//"))):
+                            self.quirks = True
+                    elif sys_id is not None and ascii_lower(sys_id) == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd":
+                        self.quirks = True
+                self._append_child(self.doc, self._make_node("doctype"))
+                self.mode = "before_html"
+            return
+
+        if self._is_foreign_token(tok_kind, tok_val):
+            self._step_foreign(tok_kind, tok_val)
+            return
+
+        self._dispatch_mode(self.mode, tok_kind, tok_val)
+
+    def _split_leading_ws(self, s: str) -> tuple[str, str]:
+        i = 0
+        while i < len(s) and s[i] in ("\t", "\n", "\f", "\r", " "):
+            i += 1
+        return s[:i], s[i:]
+
+    def _dispatch_mode(self, mode: str, tok_kind: str, tok_val: object) -> None:
+        if mode == "in_table_text":
+            if tok_kind == "chars":
+                self.pending_table_text.append(str(tok_val))
+                return
+            joined = "".join(self.pending_table_text)
+            self.pending_table_text.clear()
+            if any(c not in ("\t", "\n", "\f", "\r", " ") for c in joined):
+                self._foster_in_body("chars", joined)
+            else:
+                self._append_text(joined)
+            orig = self.orig_mode or "in_table"
+            self.orig_mode = None
+            self.mode = orig
+            self._dispatch_mode(orig, tok_kind, tok_val)
+            return
+
+        if mode == "initial":
+            if tok_kind == "chars":
+                _, rest = self._split_leading_ws(str(tok_val))
+                if not rest:
+                    return
+                tok_val = rest
+            elif tok_kind == "comment":
+                self._append_comment(str(tok_val), parent=self.doc)
+                return
+            self.quirks = True
+            self.mode = "before_html"
+            self._dispatch_mode("before_html", tok_kind, tok_val)
+            return
+
+        if mode == "before_html":
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val), parent=self.doc)
+                return
+            if tok_kind == "chars":
+                _, rest = self._split_leading_ws(str(tok_val))
+                if not rest:
+                    return
+                tok_val = rest
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                if not tok_val.is_end and tok_val.name == "html":
+                    root = self._make_node("el", name="html", ns="html", attrs=tok_val.attrs)
+                    self._append_child(self.doc, root)
+                    self.open_elems.append(root)
+                    self.mode = "before_head"
+                    return
+                if tok_val.is_end and tok_val.name not in ("head", "body", "html", "br"):
+                    return
+            root = self._make_node("el", name="html", ns="html")
+            self._append_child(self.doc, root)
+            self.open_elems.append(root)
+            self.mode = "before_head"
+            self._dispatch_mode("before_head", tok_kind, tok_val)
+            return
+
+        if mode == "before_head":
+            if tok_kind == "chars":
+                _, rest = self._split_leading_ws(str(tok_val))
+                if not rest:
+                    return
+                tok_val = rest
+            elif tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            elif tok_kind == "tag" and isinstance(tok_val, TagTok):
+                if not tok_val.is_end and tok_val.name == "html":
+                    self._dispatch_mode("in_body", tok_kind, tok_val)
+                    return
+                if not tok_val.is_end and tok_val.name == "head":
+                    self.head_elem = self._insert_html_el(tok_val, push=True)
+                    self.mode = "in_head"
+                    return
+                if tok_val.is_end and tok_val.name not in ("head", "body", "html", "br"):
+                    return
+            self.head_elem = self._insert_html_el(TagTok(False, "head"), push=True)
+            self.mode = "in_head"
+            self._dispatch_mode("in_head", tok_kind, tok_val)
+            return
+
+        if mode == "in_head":
+            if tok_kind == "chars":
+                ws, rest = self._split_leading_ws(str(tok_val))
+                if ws:
+                    self._append_text(ws)
+                if not rest:
+                    return
+                tok_val = rest
+            elif tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            elif tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                if not t.is_end:
+                    if t.name == "html":
+                        self._dispatch_mode("in_body", tok_kind, t)
+                        return
+                    if t.name in ("base", "basefont", "bgsound", "link", "meta"):
+                        self._insert_html_el(t, push=False)
+                        return
+                    if t.name == "title":
+                        self._enter_raw(t, "RCDATA")
+                        return
+                    if t.name in ("noframes", "style", "noscript"):
+                        self._enter_raw(t, "RAWTEXT")
+                        return
+                    if t.name == "script":
+                        self._enter_raw(t, "SCRIPT_DATA")
+                        return
+                    if t.name == "template":
+                        self._insert_html_el(t, push=True)
+                        self.active_fmt.append(None)
+                        self.frameset_ok = False
+                        self.mode = "in_template"
+                        self.template_modes.append("in_template")
+                        return
+                    if t.name == "head":
+                        return
+                else:
+                    if t.name == "head":
+                        self.open_elems.pop()
+                        self.mode = "after_head"
+                        return
+                    if t.name == "template":
+                        if self._in_open_html("template"):
+                            self._gen_implied(thorough=True)
+                            self._pop_until_html({"template"})
+                            self._clear_fmt_to_marker()
+                            self.template_modes.pop()
+                            self._reset_insertion_mode()
+                        return
+                    if t.name not in ("body", "html", "br"):
+                        return
+            self.open_elems.pop()
+            self.mode = "after_head"
+            self._dispatch_mode("after_head", tok_kind, tok_val)
+            return
+
+        if mode == "after_head":
+            if tok_kind == "chars":
+                ws, rest = self._split_leading_ws(str(tok_val))
+                if ws:
+                    self._append_text(ws)
+                if not rest:
+                    return
+                tok_val = rest
+            elif tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            elif tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                if not t.is_end:
+                    if t.name == "html":
+                        self._dispatch_mode("in_body", tok_kind, t)
+                        return
+                    if t.name == "body":
+                        self._insert_html_el(t, push=True)
+                        self.frameset_ok = False
+                        self.mode = "in_body"
+                        return
+                    if t.name == "frameset":
+                        self._insert_html_el(t, push=True)
+                        self.mode = "in_frameset"
+                        return
+                    if t.name in ("base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"):
+                        assert self.head_elem is not None
+                        self.open_elems.append(self.head_elem)
+                        self._dispatch_mode("in_head", tok_kind, t)
+                        if self.head_elem in self.open_elems:
+                            self.open_elems.remove(self.head_elem)
+                        return
+                    if t.name == "head":
+                        return
+                else:
+                    if t.name == "template":
+                        self._dispatch_mode("in_head", tok_kind, t)
+                        return
+                    if t.name not in ("body", "html", "br"):
+                        return
+            self._insert_html_el(TagTok(False, "body"), push=True)
+            self.mode = "in_body"
+            self._dispatch_mode("in_body", tok_kind, tok_val)
+            return
+
+        if mode == "text":
+            if tok_kind == "chars":
+                self._append_text(str(tok_val))
+                return
+            if tok_kind == "eof":
+                self.open_elems.pop()
+                orig = self.orig_mode or "in_body"
+                self.orig_mode = None
+                self.mode = orig
+                self._dispatch_mode(orig, tok_kind, tok_val)
+                return
+            if tok_kind == "tag":
+                self.open_elems.pop()
+                orig = self.orig_mode or "in_body"
+                self.orig_mode = None
+                self.mode = orig
+                return
+            return
+
+        if mode == "in_body":
+            if tok_kind == "chars":
+                s = str(tok_val)
+                self._reconstruct_fmt()
+                if any(c not in ("\t", "\n", "\f", "\r", " ") for c in s):
+                    self.frameset_ok = False
+                self._append_text(s)
+                return
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            if tok_kind == "eof":
+                if self.template_modes:
+                    self._dispatch_mode("in_template", tok_kind, tok_val)
+                return
+            assert tok_kind == "tag" and isinstance(tok_val, TagTok)
+            t = tok_val
+            if not t.is_end:
+                nm = t.name
+                if nm == "html":
+                    return
+                if nm in ("base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"):
+                    self._dispatch_mode("in_head", tok_kind, t)
+                    return
+                if nm == "body":
+                    if len(self.open_elems) > 1 and self.open_elems[1].ns == "html" and self.open_elems[1].name == "body" and not self._in_open_html("template"):
+                        self.frameset_ok = False
+                    return
+                if nm == "frameset":
+                    if not self.frameset_ok:
+                        return
+                    if len(self.open_elems) <= 1 or not (self.open_elems[1].ns == "html" and self.open_elems[1].name == "body"):
+                        return
+                    body_node = self.open_elems[1]
+                    if body_node.parent is not None:
+                        body_node.parent.children = [c for c in body_node.parent.children if c is not body_node]
+                        body_node.parent = None
+                    del self.open_elems[1:]
+                    self._insert_html_el(t, push=True)
+                    self.mode = "in_frameset"
+                    return
+                if nm in P_CLOSING_BLOCKS:
+                    self._close_p_in_button_scope()
+                    self._insert_html_el(t, push=True)
+                    return
+                if nm in HEADING_ELEMENTS:
+                    self._close_p_in_button_scope()
+                    if self.open_elems and self.open_elems[-1].ns == "html" and self.open_elems[-1].name in HEADING_ELEMENTS:
+                        self.open_elems.pop()
+                    self._insert_html_el(t, push=True)
+                    return
+                if nm in ("pre", "listing"):
+                    self._close_p_in_button_scope()
+                    self._insert_html_el(t, push=True)
+                    self.ignore_lf = True
+                    self.frameset_ok = False
+                    return
+                if nm == "form":
+                    if self.form_elem is not None and not self._in_open_html("template"):
+                        return
+                    self._close_p_in_button_scope()
+                    el = self._insert_html_el(t, push=True)
+                    if not self._in_open_html("template"):
+                        self.form_elem = el
+                    return
+                if nm in ("li", "dd", "dt"):
+                    self.frameset_ok = False
+                    targets = {"li"} if nm == "li" else {"dd", "dt"}
+                    for node in reversed(self.open_elems):
+                        if node.ns == "html" and node.name in targets:
+                            self._gen_implied(except_html=node.name)
+                            self._pop_until_html({node.name})
+                            break
+                        if self._is_special(node) and not (node.ns == "html" and node.name in ("address", "div", "p")):
+                            break
+                    self._close_p_in_button_scope()
+                    self._insert_html_el(t, push=True)
+                    return
+                if nm == "plaintext":
+                    self._close_p_in_button_scope()
+                    self._insert_html_el(t, push=True)
+                    self.tok_state = "PLAINTEXT"
+                    return
+                if nm == "button":
+                    if self._in_scope("button"):
+                        self._gen_implied()
+                        self._pop_until_html({"button"})
+                    self._reconstruct_fmt()
+                    self._insert_html_el(t, push=True)
+                    self.frameset_ok = False
+                    return
+                if nm == "a":
+                    for idx in range(len(self.active_fmt) - 1, -1, -1):
+                        ent = self.active_fmt[idx]
+                        if ent is None:
+                            break
+                        if ent[1].name == "a":
+                            a_el = ent[0]
+                            self._adoption_agency("a")
+                            self.active_fmt = [e for e in self.active_fmt if not (e is not None and e[0] is a_el)]
+                            if a_el in self.open_elems:
+                                self.open_elems.remove(a_el)
+                            break
+                    self._reconstruct_fmt()
+                    el = self._insert_html_el(t, push=True)
+                    self._push_fmt(el, t)
+                    return
+                if nm in FORMATTING_ELEMENTS:
+                    self._reconstruct_fmt()
+                    if nm == "nobr" and self._in_scope("nobr"):
+                        self._adoption_agency("nobr")
+                        self._reconstruct_fmt()
+                    el = self._insert_html_el(t, push=True)
+                    self._push_fmt(el, t)
+                    return
+                if nm in ("applet", "marquee", "object"):
+                    self._reconstruct_fmt()
+                    self._insert_html_el(t, push=True)
+                    self.active_fmt.append(None)
+                    self.frameset_ok = False
+                    return
+                if nm == "table":
+                    if not self.quirks:
+                        self._close_p_in_button_scope()
+                    self._insert_html_el(t, push=True)
+                    self.frameset_ok = False
+                    self.mode = "in_table"
+                    return
+                if nm in ("area", "br", "embed", "img", "keygen", "wbr", "input"):
+                    keep_fs = nm == "input" and ascii_lower(t.attr_dict().get("type", "")) == "hidden"
+                    self._reconstruct_fmt()
+                    self._insert_html_el(t, push=False)
+                    if not keep_fs:
+                        self.frameset_ok = False
+                    return
+                if nm in ("param", "source", "track"):
+                    self._insert_html_el(t, push=False)
+                    return
+                if nm == "hr":
+                    self._close_p_in_button_scope()
+                    self._insert_html_el(t, push=False)
+                    self.frameset_ok = False
+                    return
+                if nm == "image":
+                    self._dispatch_mode("in_body", "tag", TagTok(False, "img", t.self_closing, t.attrs))
+                    return
+                if nm == "textarea":
+                    self.ignore_lf = True
+                    self.frameset_ok = False
+                    self._enter_raw(t, "RCDATA")
+                    return
+                if nm == "xmp":
+                    self._close_p_in_button_scope()
+                    self._reconstruct_fmt()
+                    self.frameset_ok = False
+                    self._enter_raw(t, "RAWTEXT")
+                    return
+                if nm == "iframe":
+                    self.frameset_ok = False
+                    self._enter_raw(t, "RAWTEXT")
+                    return
+                if nm in ("noembed", "noscript"):
+                    self._enter_raw(t, "RAWTEXT")
+                    return
+                if nm == "select":
+                    self._reconstruct_fmt()
+                    self._insert_html_el(t, push=True)
+                    self.frameset_ok = False
+                    if self.mode in ("in_table", "in_caption", "in_table_body", "in_row", "in_cell"):
+                        self.mode = "in_select_in_table"
+                    else:
+                        self.mode = "in_select"
+                    return
+                if nm in ("optgroup", "option"):
+                    if self._cur_is_html("option"):
+                        self.open_elems.pop()
+                    self._reconstruct_fmt()
+                    self._insert_html_el(t, push=True)
+                    return
+                if nm in ("rb", "rtc"):
+                    if self._in_scope("ruby"):
+                        self._gen_implied()
+                    self._insert_html_el(t, push=True)
+                    return
+                if nm in ("rp", "rt"):
+                    if self._in_scope("ruby"):
+                        self._gen_implied(except_html="rtc")
+                    self._insert_html_el(t, push=True)
+                    return
+                if nm == "math":
+                    self._reconstruct_fmt()
+                    self._insert_html_el(t, push=not t.self_closing, ns="mathml")
+                    return
+                if nm == "svg":
+                    self._reconstruct_fmt()
+                    self._insert_html_el(t, push=not t.self_closing, ns="svg")
+                    return
+                if nm in ("caption", "col", "colgroup", "frame", "head", "tbody", "td", "tfoot", "th", "thead", "tr"):
+                    return
+                self._reconstruct_fmt()
+                self._insert_html_el(t, push=True)
+                return
+
+            # End tags in `in_body`
+            nm = t.name
+            if nm == "template":
+                self._dispatch_mode("in_head", tok_kind, t)
+                return
+            if nm == "body":
+                if self._in_scope("body"):
+                    self.mode = "after_body"
+                return
+            if nm == "html":
+                if self._in_scope("body"):
+                    self.mode = "after_body"
+                    self._dispatch_mode("after_body", tok_kind, t)
+                return
+            if nm in GENERIC_END_BLOCKS:
+                if self._in_scope(nm):
+                    self._gen_implied()
+                    self._pop_until_html({nm})
+                return
+            if nm == "form":
+                if not self._in_open_html("template"):
+                    node = self.form_elem
+                    self.form_elem = None
+                    if node is None or not self._in_scope_node(node):
+                        return
+                    self._gen_implied()
+                    if node in self.open_elems:
+                        self.open_elems.remove(node)
+                else:
+                    if not self._in_scope("form"):
+                        return
+                    self._gen_implied()
+                    self._pop_until_html({"form"})
+                return
+            if nm == "p":
+                if not self._in_scope("p", "button"):
+                    self._insert_html_el(TagTok(False, "p"), push=True)
+                self._close_p_in_button_scope()
+                return
+            if nm in ("li", "dd", "dt"):
+                sc = "list" if nm == "li" else "default"
+                if self._in_scope(nm, sc):
+                    self._gen_implied(except_html=nm)
+                    self._pop_until_html({nm})
+                return
+            if nm in HEADING_ELEMENTS:
+                if self._any_heading_in_scope():
+                    self._gen_implied()
+                    self._pop_until_html(HEADING_ELEMENTS)
+                return
+            if nm in FORMATTING_ELEMENTS:
+                self._adoption_agency(nm)
+                return
+            if nm in ("applet", "marquee", "object"):
+                if self._in_scope(nm):
+                    self._gen_implied()
+                    self._pop_until_html({nm})
+                    self._clear_fmt_to_marker()
+                return
+            if nm == "br":
+                self._dispatch_mode("in_body", "tag", TagTok(False, "br"))
+                return
+            self._any_other_end_in_body(nm)
+            return
+
+        if mode == "in_table":
+            if tok_kind == "chars":
+                if self._cur().ns == "html" and self._cur().name in ("table", "tbody", "tfoot", "thead", "tr"):
+                    self.pending_table_text.clear()
+                    self.orig_mode = self.mode
+                    self.mode = "in_table_text"
+                    self._dispatch_mode("in_table_text", tok_kind, tok_val)
+                else:
+                    self._foster_in_body(tok_kind, tok_val)
+                return
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            if tok_kind == "eof":
+                self._dispatch_mode("in_body", tok_kind, tok_val)
+                return
+            assert tok_kind == "tag" and isinstance(tok_val, TagTok)
+            t = tok_val
+            if not t.is_end:
+                if t.name == "caption":
+                    self._pop_until_current_html(TABLE_SCOPE)
+                    self.active_fmt.append(None)
+                    self._insert_html_el(t, push=True)
+                    self.mode = "in_caption"
+                    return
+                if t.name == "colgroup":
+                    self._pop_until_current_html(TABLE_SCOPE)
+                    self._insert_html_el(t, push=True)
+                    self.mode = "in_colgroup"
+                    return
+                if t.name == "col":
+                    self._pop_until_current_html(TABLE_SCOPE)
+                    self._insert_html_el(TagTok(False, "colgroup"), push=True)
+                    self.mode = "in_colgroup"
+                    self._dispatch_mode("in_colgroup", tok_kind, t)
+                    return
+                if t.name in ("tbody", "tfoot", "thead"):
+                    self._pop_until_current_html(TABLE_SCOPE)
+                    self._insert_html_el(t, push=True)
+                    self.mode = "in_table_body"
+                    return
+                if t.name in ("td", "th", "tr"):
+                    self._pop_until_current_html(TABLE_SCOPE)
+                    self._insert_html_el(TagTok(False, "tbody"), push=True)
+                    self.mode = "in_table_body"
+                    self._dispatch_mode("in_table_body", tok_kind, t)
+                    return
+                if t.name == "table":
+                    if self._in_scope("table", "table"):
+                        self._pop_until_html({"table"})
+                        self._reset_insertion_mode()
+                        self._dispatch_mode(self.mode, tok_kind, t)
+                    return
+                if t.name in ("style", "script", "template"):
+                    self._dispatch_mode("in_head", tok_kind, t)
+                    return
+                if t.name == "input" and ascii_lower(t.attr_dict().get("type", "")) == "hidden":
+                    self._insert_html_el(t, push=False)
+                    return
+                if t.name == "form":
+                    if not self._in_open_html("template") and self.form_elem is None:
+                        self.form_elem = self._insert_html_el(t, push=False)
+                    return
+            else:
+                if t.name == "table":
+                    if self._in_scope("table", "table"):
+                        self._pop_until_html({"table"})
+                        self._reset_insertion_mode()
+                    return
+                if t.name in ("body", "caption", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr"):
+                    return
+                if t.name == "template":
+                    self._dispatch_mode("in_head", tok_kind, t)
+                    return
+            self._foster_in_body(tok_kind, t)
+            return
+
+        if mode == "in_caption":
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                if (not t.is_end and t.name in ("caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr")) or (
+                    t.is_end and t.name in ("table", "caption")
+                ):
+                    if self._in_scope("caption", "table"):
+                        self._gen_implied()
+                        self._pop_until_html({"caption"})
+                        self._clear_fmt_to_marker()
+                        self.mode = "in_table"
+                        if not (t.is_end and t.name == "caption"):
+                            self._dispatch_mode("in_table", tok_kind, t)
+                    return
+                if t.is_end and t.name in ("body", "col", "colgroup", "html", "tbody", "td", "tfoot", "th", "thead", "tr"):
+                    return
+            self._dispatch_mode("in_body", tok_kind, tok_val)
+            return
+
+        if mode == "in_colgroup":
+            if tok_kind == "chars":
+                ws, rest = self._split_leading_ws(str(tok_val))
+                if ws:
+                    self._append_text(ws)
+                if not rest:
+                    return
+                tok_val = rest
+            elif tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            elif tok_kind == "eof":
+                self._dispatch_mode("in_body", tok_kind, tok_val)
+                return
+            elif tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                if not t.is_end and t.name == "html":
+                    self._dispatch_mode("in_body", tok_kind, t)
+                    return
+                if not t.is_end and t.name == "col":
+                    self._insert_html_el(t, push=False)
+                    return
+                if t.is_end and t.name == "colgroup":
+                    if self._cur_is_html("colgroup"):
+                        self.open_elems.pop()
+                        self.mode = "in_table"
+                    return
+                if t.is_end and t.name == "col":
+                    return
+                if t.name == "template":
+                    self._dispatch_mode("in_head", tok_kind, t)
+                    return
+            if self._cur_is_html("colgroup"):
+                self.open_elems.pop()
+                self.mode = "in_table"
+                self._dispatch_mode("in_table", tok_kind, tok_val)
+            return
+
+        if mode == "in_table_body":
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                ctx = {"tbody", "tfoot", "thead", "template", "html"}
+                if not t.is_end and t.name == "tr":
+                    self._pop_until_current_html(ctx)
+                    self._insert_html_el(t, push=True)
+                    self.mode = "in_row"
+                    return
+                if not t.is_end and t.name in ("th", "td"):
+                    self._pop_until_current_html(ctx)
+                    self._insert_html_el(TagTok(False, "tr"), push=True)
+                    self.mode = "in_row"
+                    self._dispatch_mode("in_row", tok_kind, t)
+                    return
+                if t.is_end and t.name in ("tbody", "tfoot", "thead"):
+                    if self._in_scope(t.name, "table"):
+                        self._pop_until_current_html(ctx)
+                        self.open_elems.pop()
+                        self.mode = "in_table"
+                    return
+                if (not t.is_end and t.name in ("caption", "col", "colgroup", "tbody", "tfoot", "thead")) or (t.is_end and t.name == "table"):
+                    if any(self._in_scope(x, "table") for x in ("tbody", "thead", "tfoot")):
+                        self._pop_until_current_html(ctx)
+                        self.open_elems.pop()
+                        self.mode = "in_table"
+                        self._dispatch_mode("in_table", tok_kind, t)
+                    return
+                if t.is_end and t.name in ("body", "caption", "col", "colgroup", "html", "td", "th", "tr"):
+                    return
+            self._dispatch_mode("in_table", tok_kind, tok_val)
+            return
+
+        if mode == "in_row":
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                rctx = {"tr", "template", "html"}
+                if not t.is_end and t.name in ("th", "td"):
+                    self._pop_until_current_html(rctx)
+                    self._insert_html_el(t, push=True)
+                    self.mode = "in_cell"
+                    self.active_fmt.append(None)
+                    return
+                if t.is_end and t.name == "tr":
+                    if self._in_scope("tr", "table"):
+                        self._pop_until_current_html(rctx)
+                        self.open_elems.pop()
+                        self.mode = "in_table_body"
+                    return
+                if (not t.is_end and t.name in ("caption", "col", "colgroup", "tbody", "tfoot", "thead", "tr")) or (t.is_end and t.name == "table"):
+                    if self._in_scope("tr", "table"):
+                        self._pop_until_current_html(rctx)
+                        self.open_elems.pop()
+                        self.mode = "in_table_body"
+                        self._dispatch_mode("in_table_body", tok_kind, t)
+                    return
+                if t.is_end and t.name in ("tbody", "tfoot", "thead"):
+                    if self._in_scope(t.name, "table") and self._in_scope("tr", "table"):
+                        self._pop_until_current_html(rctx)
+                        self.open_elems.pop()
+                        self.mode = "in_table_body"
+                        self._dispatch_mode("in_table_body", tok_kind, t)
+                    return
+                if t.is_end and t.name in ("body", "caption", "col", "colgroup", "html", "td", "th"):
+                    return
+            self._dispatch_mode("in_table", tok_kind, tok_val)
+            return
+
+        if mode == "in_cell":
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                if t.is_end and t.name in ("td", "th"):
+                    if self._in_scope(t.name, "table"):
+                        self._gen_implied()
+                        self._pop_until_html({t.name})
+                        self._clear_fmt_to_marker()
+                        self.mode = "in_row"
+                    return
+                if not t.is_end and t.name in ("caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"):
+                    if self._in_scope("td", "table") or self._in_scope("th", "table"):
+                        self._close_cell()
+                        self._dispatch_mode("in_row", tok_kind, t)
+                    return
+                if t.is_end and t.name in ("body", "caption", "col", "colgroup", "html"):
+                    return
+                if t.is_end and t.name in ("table", "tbody", "tfoot", "thead", "tr"):
+                    if self._in_scope(t.name, "table"):
+                        self._close_cell()
+                        self._dispatch_mode("in_row", tok_kind, t)
+                    return
+            self._dispatch_mode("in_body", tok_kind, tok_val)
+            return
+
+        if mode == "in_select_in_table":
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                if not t.is_end and t.name in ("caption", "table", "tbody", "tfoot", "thead", "tr", "td", "th"):
+                    self._pop_until_html({"select"})
+                    self._reset_insertion_mode()
+                    self._dispatch_mode(self.mode, tok_kind, t)
+                    return
+                if t.is_end and t.name in ("caption", "table", "tbody", "tfoot", "thead", "tr", "td", "th"):
+                    if self._in_scope(t.name, "table"):
+                        self._pop_until_html({"select"})
+                        self._reset_insertion_mode()
+                        self._dispatch_mode(self.mode, tok_kind, t)
+                    return
+            self._dispatch_mode("in_select", tok_kind, tok_val)
+            return
+
+        if mode == "in_select":
+            if tok_kind == "chars":
+                self._append_text(str(tok_val))
+                return
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            if tok_kind == "eof":
+                self._dispatch_mode("in_body", tok_kind, tok_val)
+                return
+            assert tok_kind == "tag" and isinstance(tok_val, TagTok)
+            t = tok_val
+            if not t.is_end:
+                if t.name == "html":
+                    self._dispatch_mode("in_body", tok_kind, t)
+                    return
+                if t.name == "option":
+                    if self._cur_is_html("option"):
+                        self.open_elems.pop()
+                    self._insert_html_el(t, push=True)
+                    return
+                if t.name == "optgroup":
+                    if self._cur_is_html("option"):
+                        self.open_elems.pop()
+                    if self._cur_is_html("optgroup"):
+                        self.open_elems.pop()
+                    self._insert_html_el(t, push=True)
+                    return
+                if t.name == "hr":
+                    if self._cur_is_html("option"):
+                        self.open_elems.pop()
+                    if self._cur_is_html("optgroup"):
+                        self.open_elems.pop()
+                    self._insert_html_el(t, push=False)
+                    return
+                if t.name == "select":
+                    if self._in_scope("select", "select"):
+                        self._pop_until_html({"select"})
+                        self._reset_insertion_mode()
+                    return
+                if t.name in ("input", "keygen", "textarea"):
+                    if self._in_scope("select", "select"):
+                        self._pop_until_html({"select"})
+                        self._reset_insertion_mode()
+                        self._dispatch_mode(self.mode, tok_kind, t)
+                    return
+                if t.name in ("script", "template"):
+                    self._dispatch_mode("in_head", tok_kind, t)
+                    return
+                return
+            else:
+                if t.name == "optgroup":
+                    if len(self.open_elems) >= 2 and self._cur_is_html("option") and self.open_elems[-2].ns == "html" and self.open_elems[-2].name == "optgroup":
+                        self.open_elems.pop()
+                    if self._cur_is_html("optgroup"):
+                        self.open_elems.pop()
+                    return
+                if t.name == "option":
+                    if self._cur_is_html("option"):
+                        self.open_elems.pop()
+                    return
+                if t.name == "select":
+                    if self._in_scope("select", "select"):
+                        self._pop_until_html({"select"})
+                        self._reset_insertion_mode()
+                    return
+                if t.name == "template":
+                    self._dispatch_mode("in_head", tok_kind, t)
+                    return
+                return
+
+        if mode == "in_template":
+            if tok_kind in ("chars", "comment"):
+                self._dispatch_mode("in_body", tok_kind, tok_val)
+                return
+            if tok_kind == "eof":
+                if not self._in_open_html("template"):
+                    return
+                self._pop_until_html({"template"})
+                self._clear_fmt_to_marker()
+                self.template_modes.pop()
+                self._reset_insertion_mode()
+                self._dispatch_mode(self.mode, tok_kind, tok_val)
+                return
+            assert tok_kind == "tag" and isinstance(tok_val, TagTok)
+            t = tok_val
+            if (not t.is_end and t.name in ("base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title")) or (
+                t.is_end and t.name == "template"
+            ):
+                self._dispatch_mode("in_head", tok_kind, t)
+                return
+            if not t.is_end:
+                new_m = "in_body"
+                if t.name in ("caption", "colgroup", "tbody", "tfoot", "thead"):
+                    new_m = "in_table"
+                elif t.name == "col":
+                    new_m = "in_colgroup"
+                elif t.name == "tr":
+                    new_m = "in_table_body"
+                elif t.name in ("td", "th"):
+                    new_m = "in_row"
+                self.template_modes[-1] = new_m
+                self.mode = new_m
+                self._dispatch_mode(new_m, tok_kind, t)
+            return
+
+        if mode == "after_body":
+            if tok_kind == "chars":
+                ws, rest = self._split_leading_ws(str(tok_val))
+                if ws:
+                    self._dispatch_mode("in_body", "chars", ws)
+                if not rest:
+                    return
+                self.mode = "in_body"
+                self._dispatch_mode("in_body", "chars", rest)
+                return
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val), parent=self.open_elems[0])
+                return
+            if tok_kind == "eof":
+                return
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                if not tok_val.is_end and tok_val.name == "html":
+                    self._dispatch_mode("in_body", tok_kind, tok_val)
+                    return
+                if tok_val.is_end and tok_val.name == "html":
+                    self.mode = "after_after_body"
+                    return
+            self.mode = "in_body"
+            self._dispatch_mode("in_body", tok_kind, tok_val)
+            return
+
+        if mode == "in_frameset":
+            if tok_kind == "chars":
+                ws = "".join(c for c in str(tok_val) if c in ("\t", "\n", "\f", "\r", " "))
+                if ws:
+                    self._append_text(ws)
+                return
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            if tok_kind == "eof":
+                return
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                t = tok_val
+                if not t.is_end and t.name == "html":
+                    self._dispatch_mode("in_body", tok_kind, t)
+                    return
+                if not t.is_end and t.name == "frameset":
+                    self._insert_html_el(t, push=True)
+                    return
+                if t.is_end and t.name == "frameset":
+                    if len(self.open_elems) > 1:
+                        self.open_elems.pop()
+                        if not self._cur_is_html("frameset"):
+                            self.mode = "after_frameset"
+                    return
+                if not t.is_end and t.name == "frame":
+                    self._insert_html_el(t, push=False)
+                    return
+                if not t.is_end and t.name == "noframes":
+                    self._dispatch_mode("in_head", tok_kind, t)
+                    return
+            return
+
+        if mode == "after_frameset":
+            if tok_kind == "chars":
+                ws = "".join(c for c in str(tok_val) if c in ("\t", "\n", "\f", "\r", " "))
+                if ws:
+                    self._append_text(ws)
+                return
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val))
+                return
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                if not tok_val.is_end and tok_val.name == "html":
+                    self._dispatch_mode("in_body", tok_kind, tok_val)
+                    return
+                if tok_val.is_end and tok_val.name == "html":
+                    self.mode = "after_after_frameset"
+                    return
+                if not tok_val.is_end and tok_val.name == "noframes":
+                    self._dispatch_mode("in_head", tok_kind, t := tok_val)
+                    return
+            return
+
+        if mode == "after_after_body":
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val), parent=self.doc)
+                return
+            if tok_kind == "eof":
+                return
+            if tok_kind == "chars":
+                ws, rest = self._split_leading_ws(str(tok_val))
+                if ws:
+                    self._dispatch_mode("in_body", "chars", ws)
+                if not rest:
+                    return
+                self.mode = "in_body"
+                self._dispatch_mode("in_body", "chars", rest)
+                return
+            if tok_kind == "tag" and isinstance(tok_val, TagTok) and not tok_val.is_end and tok_val.name == "html":
+                self._dispatch_mode("in_body", tok_kind, tok_val)
+                return
+            self.mode = "in_body"
+            self._dispatch_mode("in_body", tok_kind, tok_val)
+            return
+
+        if mode == "after_after_frameset":
+            if tok_kind == "comment":
+                self._append_comment(str(tok_val), parent=self.doc)
+                return
+            if tok_kind == "chars":
+                ws = "".join(c for c in str(tok_val) if c in ("\t", "\n", "\f", "\r", " "))
+                if ws:
+                    self._dispatch_mode("in_body", "chars", ws)
+                return
+            if tok_kind == "tag" and isinstance(tok_val, TagTok):
+                if not tok_val.is_end and tok_val.name == "html":
+                    self._dispatch_mode("in_body", tok_kind, tok_val)
+                elif not tok_val.is_end and tok_val.name == "noframes":
+                    self._dispatch_mode("in_head", tok_kind, tok_val)
+            return
+
+    def parse(self, raw_html: str) -> DomNode:
+        src = raw_html.replace("\x00", "\ufffd").replace("\r\n", "\n").replace("\r", "\n")
+        n = len(src)
+        pos = 0
+        char_buf: list[str] = []
+
+        def flush_chars() -> None:
+            if char_buf:
+                s = "".join(char_buf)
+                char_buf.clear()
+                self.process_token("chars", s)
+
+        def emit_tag_tok(tok: TagTok) -> None:
+            flush_chars()
+            if not tok.is_end:
+                self.last_start_tag = tok.name
+            self.tok_state = "DATA"
+            self.process_token("tag", tok)
+
+        def try_raw_end_tag(lt_pos: int) -> tuple[TagTok | None, int, bool]:
+            """At src[lt_pos] == '<' and src[lt_pos+1] == '/', check if appropriate end tag follows.
+            Returns (tag_or_None, new_pos, matched_appropriate_prefix)."""
+            j = lt_pos + 2
+            if j >= n or not is_ascii_alpha(src[j]):
+                return None, lt_pos, False
+            low_chars: list[str] = []
+            while j < n and is_ascii_alpha(src[j]):
+                low_chars.append(ascii_lower_ch(src[j]))
+                cand = "".join(low_chars)
+                if cand == self.last_start_tag and (j + 1 < n and src[j + 1] in ("\t", "\n", "\f", " ", "/", ">")):
+                    flush_chars()
+                    tok, next_p = parse_tag_tail(src, j + 1, True, cand)
+                    return tok, next_p, True
+                j += 1
+            return None, lt_pos, False
+
+        while pos < n:
+            st = self.tok_state
+            if st == "PLAINTEXT":
+                char_buf.append(src[pos:])
+                pos = n
+                break
+
+            if st in ("RCDATA", "RAWTEXT"):
+                ch = src[pos]
+                if st == "RCDATA" and ch == "&":
+                    dec, pos = consume_charref(src, pos, False)
+                    char_buf.append(dec)
+                    continue
+                if ch == "<" and pos + 1 < n and src[pos + 1] == "/":
+                    tok, next_p, matched = try_raw_end_tag(pos)
+                    if matched:
+                        pos = next_p
+                        if tok is not None:
+                            emit_tag_tok(tok)
+                        continue
+                char_buf.append(ch)
+                pos += 1
+                continue
+
+            if st == "SCRIPT_DATA":
+                # Sub-states inside script data: "normal", "escaped", "escaped_dash", "escaped_dash_dash",
+                # "double_escaped", "double_escaped_dash", "double_escaped_dash_dash"
+                sub = "normal"
+                while pos < n and self.tok_state == "SCRIPT_DATA":
+                    ch = src[pos]
+                    if sub == "normal":
+                        if ch == "<":
+                            if pos + 1 < n and src[pos + 1] == "/":
+                                tok, next_p, matched = try_raw_end_tag(pos)
+                                if matched:
+                                    pos = next_p
+                                    if tok is not None:
+                                        emit_tag_tok(tok)
+                                    break
+                            elif src.startswith("<!--", pos):
+                                char_buf.append("<!--")
+                                pos += 4
+                                sub = "escaped_dash_dash"
+                                continue
+                        char_buf.append(ch)
+                        pos += 1
+                    elif sub in ("escaped", "escaped_dash", "escaped_dash_dash"):
+                        if ch == "-":
+                            char_buf.append("-")
+                            pos += 1
+                            sub = "escaped_dash" if sub == "escaped" else "escaped_dash_dash"
+                        elif ch == ">" and sub == "escaped_dash_dash":
+                            char_buf.append(">")
+                            pos += 1
+                            sub = "normal"
+                        elif ch == "<":
+                            if pos + 1 < n and src[pos + 1] == "/":
+                                tok, next_p, matched = try_raw_end_tag(pos)
+                                if matched:
+                                    pos = next_p
+                                    if tok is not None:
+                                        emit_tag_tok(tok)
+                                    break
+                                char_buf.append("<")
+                                pos += 1
+                                sub = "escaped"
+                            elif pos + 1 < n and is_ascii_alpha(src[pos + 1]):
+                                char_buf.append("<")
+                                pos += 1
+                                tmp_low: list[str] = []
+                                while pos < n and is_ascii_alpha(src[pos]):
+                                    tmp_low.append(ascii_lower_ch(src[pos]))
+                                    char_buf.append(src[pos])
+                                    pos += 1
+                                if pos < n and src[pos] in ("\t", "\n", "\f", " ", "/", ">"):
+                                    char_buf.append(src[pos])
+                                    pos += 1
+                                    sub = "double_escaped" if "".join(tmp_low) == "script" else "escaped"
+                                else:
+                                    sub = "escaped"
+                            else:
+                                char_buf.append("<")
+                                pos += 1
+                                sub = "escaped"
+                        else:
+                            char_buf.append(ch)
+                            pos += 1
+                            sub = "escaped"
+                    else:
+                        # double_escaped, double_escaped_dash, double_escaped_dash_dash
+                        if ch == "-":
+                            char_buf.append("-")
+                            pos += 1
+                            sub = "double_escaped_dash" if sub == "double_escaped" else "double_escaped_dash_dash"
+                        elif ch == ">" and sub == "double_escaped_dash_dash":
+                            char_buf.append(">")
+                            pos += 1
+                            sub = "normal"
+                        elif ch == "<":
+                            char_buf.append("<")
+                            pos += 1
+                            if pos < n and src[pos] == "/":
+                                char_buf.append("/")
+                                pos += 1
+                                tmp_low = []
+                                while pos < n and is_ascii_alpha(src[pos]):
+                                    tmp_low.append(ascii_lower_ch(src[pos]))
+                                    char_buf.append(src[pos])
+                                    pos += 1
+                                if pos < n and src[pos] in ("\t", "\n", "\f", " ", "/", ">"):
+                                    char_buf.append(src[pos])
+                                    pos += 1
+                                    sub = "escaped" if "".join(tmp_low) == "script" else "double_escaped"
+                                else:
+                                    sub = "double_escaped"
+                            else:
+                                sub = "double_escaped"
+                        else:
+                            char_buf.append(ch)
+                            pos += 1
+                            sub = "double_escaped"
+                continue
+
+            # DATA state
+            ch = src[pos]
+            if ch == "&":
+                dec, pos = consume_charref(src, pos, False)
+                char_buf.append(dec)
+                continue
+            if ch != "<":
+                next_amp = src.find("&", pos)
+                next_lt = src.find("<", pos)
+                candidates = [x for x in (next_amp, next_lt) if x != -1]
+                stop = min(candidates) if candidates else n
+                char_buf.append(src[pos:stop])
+                pos = stop
+                continue
+
+            # ch == '<' in DATA state
+            if pos + 1 >= n:
+                char_buf.append("<")
+                pos += 1
+                break
+            nxt = src[pos + 1]
+            if nxt == "!":
+                if src.startswith("<!--", pos):
+                    flush_chars()
+                    ctext, pos = parse_comment(src, pos + 4)
+                    self.process_token("comment", ctext)
+                    continue
+                if pos + 9 <= n and ascii_lower(src[pos + 2 : pos + 9]) == "doctype":
+                    flush_chars()
+                    dt_info, pos = parse_doctype(src, pos + 9)
+                    self.process_token("doctype", dt_info)
+                    continue
+                if src.startswith("<![CDATA[", pos) and self.adjusted_not_html_ns():
+                    end_cd = src.find("]]>", pos + 9)
+                    if end_cd == -1:
+                        char_buf.append(src[pos + 9 :])
+                        pos = n
+                    else:
+                        char_buf.append(src[pos + 9 : end_cd])
+                        pos = end_cd + 3
+                    continue
+                flush_chars()
+                end_b = src.find(">", pos + 2)
+                if end_b == -1:
+                    self.process_token("comment", src[pos + 2 :])
+                    pos = n
+                else:
+                    self.process_token("comment", src[pos + 2 : end_b])
+                    pos = end_b + 1
+                continue
+
+            if nxt == "?":
+                flush_chars()
+                end_b = src.find(">", pos + 1)
+                if end_b == -1:
+                    self.process_token("comment", src[pos + 1 :])
+                    pos = n
+                else:
+                    self.process_token("comment", src[pos + 1 : end_b])
+                    pos = end_b + 1
+                continue
+
+            if nxt == "/":
+                if pos + 2 >= n:
+                    char_buf.append("</")
+                    pos = n
+                    break
+                c2 = src[pos + 2]
+                if c2 == ">":
+                    pos += 3
+                    continue
+                if is_ascii_alpha(c2):
+                    j = pos + 2
+                    tchars: list[str] = []
+                    while j < n and src[j] not in ("\t", "\n", "\f", " ", "/", ">"):
+                        tchars.append(ascii_lower_ch(src[j]))
+                        j += 1
+                    if j >= n:
+                        pos = n
+                        break
+                    tok, pos = parse_tag_tail(src, j, True, "".join(tchars))
+                    if tok is not None:
+                        emit_tag_tok(tok)
+                    continue
+                flush_chars()
+                end_b = src.find(">", pos + 2)
+                if end_b == -1:
+                    self.process_token("comment", src[pos + 2 :])
+                    pos = n
+                else:
+                    self.process_token("comment", src[pos + 2 : end_b])
+                    pos = end_b + 1
+                continue
+
+            if is_ascii_alpha(nxt):
+                j = pos + 1
+                tchars = []
+                while j < n and src[j] not in ("\t", "\n", "\f", " ", "/", ">"):
+                    tchars.append(ascii_lower_ch(src[j]))
+                    j += 1
+                if j >= n:
+                    pos = n
+                    break
+                tok, pos = parse_tag_tail(src, j, False, "".join(tchars))
+                if tok is not None:
+                    emit_tag_tok(tok)
+                continue
+
+            char_buf.append("<")
+            pos += 1
+
+        flush_chars()
+        self.process_token("eof", None)
+        return self.doc
+
+
+HTML_CANDIDATE_BLOCK_KINDS = {
     "h1": "html:heading",
     "h2": "html:heading",
     "h3": "html:heading",
@@ -795,318 +2862,25 @@ HTML_CANDIDATE_BLOCK_KINDS: dict[str, str] = {
     "blockquote": "html:blockquote",
 }
 HTML_EXCLUDED_TAGS = frozenset({"script", "style", "noscript", "template"})
-HTML_VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
-HTML_P_CLOSING_START_TAGS = frozenset(
-    {
-        "address",
-        "article",
-        "aside",
-        "blockquote",
-        "details",
-        "dialog",
-        "dir",
-        "div",
-        "dl",
-        "fieldset",
-        "figcaption",
-        "figure",
-        "footer",
-        "form",
-        "h1",
-        "h2",
-        "h3",
-        "h4",
-        "h5",
-        "h6",
-        "header",
-        "hgroup",
-        "hr",
-        "main",
-        "menu",
-        "nav",
-        "ol",
-        "p",
-        "pre",
-        "search",
-        "section",
-        "table",
-        "ul",
-    }
-)
-HTML_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
-HTML_P_BUTTON_SCOPE_BARRIERS = frozenset(
-    {"applet", "button", "caption", "html", "marquee", "noscript", "object", "table", "td", "template", "th"}
-)
-HTML_HEAD_ONLY_TAGS = frozenset({"base", "basefont", "bgsound", "link", "meta", "style", "title"})
 
 
 def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
-    """Reference WHATWG HTML5 (`scripting_enabled = true`, matching `html5ever` / `scraper::Html::parse_document` default) +
-    disjoint streaming `B_html` leaf constructor matching docs/spec/text-assembly-v0.md §2.2:
-    - Replaces U+0000 with U+FFFD and normalizes CRLF/CR to LF.
-    - Enforces HTML5 rawtext/script-data tokenization on `<script>`, `<style>`, and `<noscript>` (including when written with a
-      trailing slash `<script/>`, `<style/>`, `<noscript/>`, consuming raw text until the matching `</script>`/`</style>`/`</noscript>`
-      or EOF so inner `</div>`/`<p>` markup never escapes!).
-    - Models HTML5 document `<html>` -> `<head>` / single implicit-or-explicit `<body>` insertion modes: duplicate `<body>` start
-      tags and `</body>` / `</html>` end tags merge/retain a single `<body>` so content before, between, and after `<body>` tags
-      lands inside that `<body>` without loss; `</br>` acts as `<br>`; `<p>` auto-closes across all WHATWG `in body` block tags
-      (including `<hr>`, `<address>`, `<form>`, etc.); nested `<h1>..<h6>` auto-close an immediately open heading; and `<template>`
-      isolates inner unmatched/outer end tags.
-    - Skips excluded subtrees (`<script>`, `<style>`, `<noscript>`, `<template>`) completely with all descendants.
-    - Every text node and `<br>` belongs exclusively to its innermost open `B_html` ancestor (flushing any outer `B_html`
-      ancestor on inner `B_html` start and resuming outer accumulation after inner `B_html` closes, except inside `<pre>`
-      where descendant tags other than `<br>` and excluded subtrees remain inline)."""
-    preprocessed = raw_html.replace("\x00", "\ufffd").replace("\r\n", "\n").replace("\r", "\n")
+    doc = Html5DocumentParser().parse(raw_html)
 
-    # Pre-normalize HTML5 `<script .../>`, `<style .../>`, and `<noscript ...>` (`scripting_enabled = true` rawtext!) so Python's
-    # `HTMLParser` (which only natively enters raw CDATA mode on non-self-closing `script`/`style`) treats `<noscript>` identically
-    # to rawtext and strips any non-void trailing `/` on `script`/`style`/`noscript`!
-    def prepare_html5_rawtext_elements(src: str) -> str:
-        out_parts: list[str] = []
-        i = 0
-        n = len(src)
-        in_raw: str | None = None
-        while i < n:
-            if in_raw is not None:
-                close_pat = f"</{in_raw}"
-                pos = src.lower().find(close_pat, i)
-                if pos == -1:
-                    # Unclosed rawtext element consumes through EOF: drop rawtext payload and close synthetic excluded tag
-                    if in_raw == "noscript":
-                        out_parts.append("</noscript>")
-                    else:
-                        out_parts.append(src[i:])
-                    break
-                after = pos + len(close_pat)
-                if after < n and src[after] in (" ", "\t", "\n", "\f", ">", "/"):
-                    end_gt = src.find(">", after)
-                    if end_gt == -1:
-                        if in_raw == "noscript":
-                            out_parts.append("</noscript>")
-                        else:
-                            out_parts.append(src[i:])
-                        break
-                    if in_raw == "noscript":
-                        # Omit rawtext payload inside excluded `<noscript>...</noscript>` so HTMLParser never tokenizes inner tags!
-                        out_parts.append("</noscript>")
-                    else:
-                        out_parts.append(src[i : end_gt + 1])
-                    i = end_gt + 1
-                    in_raw = None
-                else:
-                    if in_raw != "noscript":
-                        out_parts.append(src[i:after])
-                    i = after
-                continue
+    def find_first_body(node: DomNode) -> DomNode | None:
+        if node.kind == "el":
+            if node.name in HTML_EXCLUDED_TAGS:
+                return None
+            if node.name == "body":
+                return node
+        for ch in node.children:
+            found = find_first_body(ch)
+            if found is not None:
+                return found
+        return None
 
-            lt = src.find("<", i)
-            if lt == -1:
-                out_parts.append(src[i:])
-                break
-            out_parts.append(src[i:lt])
-            if src.startswith("<!--", lt):
-                end_c = src.find("-->", lt + 4)
-                if end_c == -1:
-                    out_parts.append(src[lt:])
-                    break
-                out_parts.append(src[lt : end_c + 3])
-                i = end_c + 3
-                continue
-
-            j = lt + 1
-            if j < n and (src[j].isalpha() or src[j] == "/"):
-                is_end = src[j] == "/"
-                t_start = j + (1 if is_end else 0)
-                t_end = t_start
-                while t_end < n and (src[t_end].isalnum() or src[t_end] in ("-", ":")):
-                    t_end += 1
-                t_name = src[t_start:t_end].lower()
-                k = t_end
-                quote: str | None = None
-                while k < n:
-                    ch = src[k]
-                    if quote is not None:
-                        if ch == quote:
-                            quote = None
-                    else:
-                        if ch in ('"', "'"):
-                            quote = ch
-                        elif ch == ">":
-                            break
-                    k += 1
-                if k < n and src[k] == ">":
-                    raw_tag = src[lt : k + 1]
-                    if not is_end and t_name in ("script", "style", "noscript"):
-                        m = k - 1
-                        while m >= t_end and src[m] in (" ", "\t", "\n", "\f"):
-                            m -= 1
-                        if m >= t_end and src[m] == "/":
-                            raw_tag = src[lt:m] + ">"
-                        if t_name == "noscript":
-                            out_parts.append("<noscript>")
-                        else:
-                            out_parts.append(raw_tag)
-                        in_raw = t_name
-                    else:
-                        out_parts.append(raw_tag)
-                    i = k + 1
-                    continue
-            out_parts.append("<")
-            i = lt + 1
-        return "".join(out_parts)
-
-    normalized_html = prepare_html5_rawtext_elements(preprocessed)
-
-    # Node format: `["el", tag_str, children_list]` or `["text", data_str]`
-    html_el: list[object] = ["el", "html", []]
-    head_el: list[object] = ["el", "head", []]
-    body_el: list[object] = ["el", "body", []]
-    html_children: list[object] = html_el[2]  # type: ignore[assignment]
-    html_children.extend([head_el, body_el])
-
-    class _HTML5TreeBuilder(HTMLParser):
-        def __init__(self) -> None:
-            super().__init__(convert_charrefs=True)
-            self.in_head_mode = True
-            self.template_depths = 0
-            self.open_stack: list[list[object]] = [html_el]
-
-        def _ensure_in_body(self) -> None:
-            if self.in_head_mode:
-                self.in_head_mode = False
-            if len(self.open_stack) == 1 or (len(self.open_stack) >= 2 and self.open_stack[1] is head_el):
-                self.open_stack = [html_el, body_el]
-
-        def _close_p_in_button_scope(self) -> None:
-            for idx in range(len(self.open_stack) - 1, 0, -1):
-                st_tag = str(self.open_stack[idx][1])
-                if st_tag == "p":
-                    del self.open_stack[idx:]
-                    return
-                if st_tag in HTML_P_BUTTON_SCOPE_BARRIERS:
-                    return
-
-        def _open_element(self, tag: str) -> None:
-            t = tag.lower()
-            if t == "html":
-                return
-            if t == "head":
-                if self.in_head_mode and self.template_depths == 0:
-                    self.open_stack = [html_el, head_el]
-                return
-            if t == "body":
-                if self.template_depths > 0:
-                    # Inside `<template>`, `<body>` is ignored per HTML5 template contents rules
-                    return
-                # HTML5: first `<body>` switches to `in body`; subsequent `<body>` start tags merge into the SINGLE `body_el`!
-                self._ensure_in_body()
-                return
-
-            # If still in initial/head mode, stay in `<head>` ONLY for head-metadata/script/noscript/template tags; any body content
-            # implicitly closes `<head>` and opens the single document `<body>`!
-            if self.in_head_mode and self.template_depths == 0:
-                if t in HTML_HEAD_ONLY_TAGS or t in ("script", "noscript", "template"):
-                    if len(self.open_stack) == 1:
-                        self.open_stack = [html_el, head_el]
-                else:
-                    self._ensure_in_body()
-
-            # HTML5 `in body` implicit end-tag rules:
-            if t in HTML_P_CLOSING_START_TAGS:
-                self._close_p_in_button_scope()
-            if t in HTML_HEADING_TAGS and self.open_stack and str(self.open_stack[-1][1]) in HTML_HEADING_TAGS:
-                self.open_stack.pop()
-            if t == "li":
-                for idx in range(len(self.open_stack) - 1, 0, -1):
-                    st_tag = str(self.open_stack[idx][1])
-                    if st_tag == "li":
-                        del self.open_stack[idx:]
-                        break
-                    if st_tag in ("ul", "ol", "menu", "template", "noscript", "address", "div", "p"):
-                        if st_tag in ("ul", "ol", "menu", "template", "noscript"):
-                            break
-
-            node: list[object] = ["el", t, []]
-            parent_children: list[object] = self.open_stack[-1][2]  # type: ignore[assignment]
-            parent_children.append(node)
-            if t not in HTML_VOID_TAGS:
-                self.open_stack.append(node)
-                if t == "template":
-                    self.template_depths += 1
-
-        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            self._open_element(tag)
-
-        def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            self._open_element(tag)
-
-        def handle_endtag(self, tag: str) -> None:
-            t = tag.lower()
-            # Per WHATWG HTML5 `in body`, stray `</br>` acts as a `<br>` start tag!
-            if t == "br":
-                self._ensure_in_body()
-                self._open_element("br")
-                return
-            if t in HTML_VOID_TAGS:
-                return
-            if t == "head":
-                if self.in_head_mode and self.template_depths == 0:
-                    self.in_head_mode = False
-                    self.open_stack = [html_el, body_el]
-                return
-            if t in ("body", "html"):
-                # Per WHATWG HTML5, `</body>` and `</html>` do NOT pop `body_el` off the stack of open elements — trailing
-                # elements/text after `</body>` continue to be inserted into the single document `body_el`!
-                return
-            # Heading end tag `</h1>..</h6>` closes ANY open heading in scope!
-            if t in HTML_HEADING_TAGS:
-                for idx in range(len(self.open_stack) - 1, 1, -1):
-                    st_tag = str(self.open_stack[idx][1])
-                    if st_tag in HTML_HEADING_TAGS:
-                        del self.open_stack[idx:]
-                        return
-                    if st_tag in ("template", "noscript", "applet", "caption", "html", "table", "td", "th", "marquee", "object"):
-                        return
-                return
-
-            for idx in range(len(self.open_stack) - 1, 1, -1):
-                st_tag = str(self.open_stack[idx][1])
-                if st_tag == t:
-                    # Pop down to `idx`, updating `template_depths` for any closed `<template>`
-                    for closed in self.open_stack[idx:]:
-                        if closed[1] == "template":
-                            self.template_depths -= 1
-                    del self.open_stack[idx:]
-                    return
-                if st_tag in ("template", "noscript") and t != st_tag:
-                    # Both `<template>` and `<noscript>` (as excluded subtrees) isolate inner stray end tags from closing
-                    # outer open elements and dropping the excluded subtree frame!
-                    return
-
-        def handle_data(self, data: str) -> None:
-            if not data:
-                return
-            if self.in_head_mode and self.template_depths == 0:
-                top_tag = str(self.open_stack[-1][1])
-                if top_tag in ("script", "style", "title", "noscript"):
-                    parent_children: list[object] = self.open_stack[-1][2]  # type: ignore[assignment]
-                    parent_children.append(["text", data])
-                    return
-                if data.strip(" \t\n\f") == "":
-                    return
-                self._ensure_in_body()
-            parent_children = self.open_stack[-1][2]  # type: ignore[assignment]
-            parent_children.append(["text", data])
-
-    tb = _HTML5TreeBuilder()
-    tb.feed(normalized_html)
-    tb.close()
-
-    selected_root = body_el
-
-    # Iterative pre-order/post-order disjoint `B_html` traversal over `selected_root`
+    selected_root = find_first_body(doc) or doc
     leaves: list[tuple[str, str]] = []
-    # Stack of `[tag, kind, buffer_str]`
     b_stack: list[list[object]] = []
     pre_depth = 0
 
@@ -1118,7 +2892,6 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
         buf = filter_hygiene(str(top[2]))
         top[2] = ""
         if kind == "html:code":
-            # Strip leading LF and ALL trailing trim-whitespace (spaces, tabs, and LFs together), preserving leading indentation!
             cleaned = buf.lstrip("\n").rstrip(TRIM_WS)
             if cleaned.strip(TRIM_WS) != "":
                 leaves.append((kind, cleaned))
@@ -1127,7 +2900,6 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
             if cleaned != "":
                 leaves.append((kind, cleaned))
 
-    # Explicit traversal stack: `("enter", node)` or `("exit_el", tag)`
     walk_stack: list[tuple[str, object]] = [("enter", selected_root)]
     while walk_stack:
         action, payload = walk_stack.pop()
@@ -1144,10 +2916,11 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
                 b_stack.pop()
             continue
 
-        node_obj: list[object] = payload  # type: ignore[assignment]
-        if node_obj[0] == "text":
+        node = payload
+        assert isinstance(node, DomNode)
+        if node.kind == "text":
             if b_stack:
-                data = str(node_obj[1])
+                data = node.name
                 top = b_stack[-1]
                 cur = str(top[2])
                 if top[1] == "html:code":
@@ -1160,7 +2933,15 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
                         top[2] = cur + trimmed
             continue
 
-        t = str(node_obj[1])
+        if node.kind in ("doc", "frag"):
+            for ch in reversed(node.children):
+                walk_stack.append(("enter", ch))
+            continue
+
+        if node.kind != "el":
+            continue
+
+        t = node.name
         if t in HTML_EXCLUDED_TAGS:
             continue
         if t == "br":
@@ -1171,7 +2952,7 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
             continue
 
         pushed_block = False
-        if t not in ("__root__", "html", "head", "body"):
+        if t not in ("html", "head", "body"):
             if pre_depth > 0:
                 if t == "pre":
                     pre_depth += 1
@@ -1180,19 +2961,15 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
                 if b_stack:
                     flush_top()
                 b_stack.append([t, HTML_CANDIDATE_BLOCK_KINDS[t], ""])
-                pushed_block = True
                 if t == "pre":
                     pre_depth = 1
+                pushed_block = True
 
         if pushed_block:
             walk_stack.append(("exit_el", t))
-        children: list[object] = node_obj[2]  # type: ignore[assignment]
-        for ch in reversed(children):
+        for ch in reversed(node.children):
             walk_stack.append(("enter", ch))
 
-    while b_stack:
-        flush_top()
-        b_stack.pop()
     return leaves
 
 
@@ -1737,7 +3514,7 @@ def verify_fixed_point_geometry_vectors() -> None:
         nul_100_leaves == [("html:list_item", "\ufffd" * 100)] and len(nul_100_html.encode("utf-8")) == 143,
         "143-byte blockquote/ul/li with 100 NULs must emit one 300-byte U+FFFD leaf",
     )
-    # Parsed-element WHATWG HTML5 `<body>` merging, implicit `<body>`, and repair controls (`scripting_enabled = false`)
+    # Parsed-element WHATWG HTML5 `<body>` merging, implicit `<body>`, and repair controls (`scripting_enabled = true`)
     require(
         extract_html_leaves_v0("<!-- <body> --><p>A</p>") == [("html:paragraph", "A")],
         "comment containing <body> must not suppress root extraction",
@@ -1823,6 +3600,46 @@ def verify_fixed_point_geometry_vectors() -> None:
         extract_html_leaves_v0("<pre>    X\n   \t\n  </pre>") == [("html:code", "    X")],
         "<pre> ending with LF + whitespace-only lines must strip combined trailing whitespace while preserving leading indentation",
     )
+    # HTML5 implied paragraph closures (`<li>`, `<dd>`, `<dt>`, `<ul>`, `<dl>`), button scope, `<select>`, foster parenting, quirks vs no-quirks `<table>`, and adoption agency
+    for html_case, expected_leaves, case_desc in (
+        ("<p>A<li>B</li>C", [("html:paragraph", "A"), ("html:list_item", "B")], "<li> closes open <p> so trailing bare text C stays outside B_html"),
+        ("<p>A<dd>B</dd>C", [("html:paragraph", "A")], "<dd> closes open <p> and keeps <dd>/trailing bare text outside B_html"),
+        ("<p>A<dt>B</dt>C", [("html:paragraph", "A")], "<dt> closes open <p> and keeps <dt>/trailing bare text outside B_html"),
+        ("<p>A<ul><li>B</li></ul>C", [("html:paragraph", "A"), ("html:list_item", "B")], "<ul> closes open <p> before list items"),
+        ("<p>A<dl><dt>T<dd>D</dl>C", [("html:paragraph", "A")], "<dl>/<dt>/<dd> closes open <p>"),
+        ("<p><li>A<li>B", [("html:list_item", "A"), ("html:list_item", "B")], "consecutive <li> elements close empty <p> and sibling <li>"),
+        ("<p>A<button>B</p>C</button>D", [("html:paragraph", "A B"), ("html:paragraph", "C D")], "</p> inside <button> respects button scope by inserting empty inner <p></p>"),
+        ("<p>A<select><p>Hidden</p></select>B</p>", [("html:paragraph", "A Hidden B")], "in-select insertion mode ignores <p>/</p> tags while retaining inner text"),
+        ("<table><p>Fostered</p><tr><td><p>Cell</p></td></tr></table>", [("html:paragraph", "Fostered"), ("html:paragraph", "Cell")], "foster parenting moves misnested <p> before <table>"),
+        ("<table><tr><td><p>Cell</p></td></tr><p>Note</p></table>", [("html:paragraph", "Note"), ("html:paragraph", "Cell")], "foster parenting after closed <tr> places outside-cell <p>Note</p> before <table> ahead of <p>Cell</p>"),
+        ("<table><tr><td><p>Cell</p></td></tr><p>Note1</p><tbody><p>Note2</p></tbody></table>", [("html:paragraph", "Note1"), ("html:paragraph", "Note2"), ("html:paragraph", "Cell")], "multiple foster-parented paragraphs across table sections preserve insertion order ahead of <table>"),
+        ("<!DOCTYPE html><p>A<table><tr><td><p>Cell</p></td></tr></table>B", [("html:paragraph", "A"), ("html:paragraph", "Cell")], "no-quirks <table> closes open <p>"),
+        ("<p>A<table><tr><td><p>Cell</p></td></tr></table>B</p>", [("html:paragraph", "A"), ("html:paragraph", "Cell"), ("html:paragraph", "B")], "quirks-mode <table> without DOCTYPE keeps outer <p> open"),
+        ("<b><p>BoldPara</b>TrailingInPara</p>", [("html:paragraph", "BoldPara TrailingInPara")], "adoption agency splits misnested formatting element without losing trailing paragraph text"),
+        # Script-data escaped and double-escaped state transitions
+        ("<p>A<script><!--<script></script><p>Hidden</p></script>B</p>", [("html:paragraph", "A B")], "HTML5 script double-escaped state keeps inner </script> and markup inside excluded <script>"),
+        ("<script><!--\n<script><p>Fake</p></script>\n--></script><p>Real</p>", [("html:paragraph", "Real")], "multi-line double-escaped script block closed after --> keeps Fake excluded"),
+        ("<script><!--<script--><script></script><p>OutsideAfterReconsumeClose</p>", [("html:paragraph", "OutsideAfterReconsumeClose")], "<script--> reconsumes '-' to exit escaped mode on --> so </script> closes script without entering double-escaped state"),
+        # RCDATA (`<textarea>`, `<title>`), RAWTEXT (`<xmp>`, `<iframe>`, `<noembed>`, `<noframes>`, `<noscript>`), and `<plaintext>`
+        ("<p><textarea><p>LiteralInTextarea</p>&amp;</textarea></p>", [("html:paragraph", "<p>LiteralInTextarea</p>&")], "<textarea> RCDATA treats markup literally while decoding character references"),
+        ("<title><p>InTitle</p></title><p>Body</p>", [("html:paragraph", "Body")], "<title> RCDATA in <head> keeps inner tags literal and outside <body>"),
+        ("<xmp><p>InXmp</p></xmp><p>AfterXmp</p>", [("html:paragraph", "AfterXmp")], "<xmp> RAWTEXT keeps inner <p> literal outside B_html"),
+        ("<p>A<xmp><p>LiteralXmp&amp;</p></xmp>B", [("html:paragraph", "A")], "<xmp> closes open <p> and enters RAWTEXT without entity decoding"),
+        ("<p>A<iframe><p>InIframe</p></iframe>B</p>", [("html:paragraph", "A <p>InIframe</p> B")], "<iframe> RAWTEXT inside <p> keeps inner markup as literal text"),
+        ("<p>A<noembed><p>InNoembed</p></noembed>B</p>", [("html:paragraph", "A <p>InNoembed</p> B")], "<noembed> RAWTEXT inside <p> keeps inner markup as literal text"),
+        ("<noframes><p>InNoframes</p></noframes><p>AfterNoframes</p>", [("html:paragraph", "AfterNoframes")], "<noframes> RAWTEXT in <head> does not leak inner markup"),
+        ("<p>Before<plaintext><p>InPlaintext", [("html:paragraph", "Before")], "<plaintext> closes <p> and consumes remainder of document as raw plaintext"),
+        # Position-preserving ASCII case folding around U+0130 ('İ') before and inside rawtext/script elements
+        ("<p>A<noscript>İ</noscript>B</p>", [("html:paragraph", "A B")], "U+0130 inside <noscript> must not shift end-tag offset"),
+        ("<p>İ<noscript>X</noscript>B</p>", [("html:paragraph", "İ B")], "U+0130 before <noscript> must not shift end-tag offset"),
+        ("<div>İİİ<script>İİİ<p>Hidden</p></script><p>VisibleAfterDottedI</p></div>", [("html:paragraph", "VisibleAfterDottedI")], "U+0130 before and inside <script> preserves closing boundary"),
+        # Quoted '>' inside rawtext/script/style end-tag attributes
+        ('<p>A<noscript>x</noscript foo=">">B</p>', [("html:paragraph", "A B")], "double-quoted '>' inside </noscript> attribute must not terminate end tag early"),
+        ('<p>A<script>x</script bar=\'>\' baz=">">B</p>', [("html:paragraph", "A B")], "single- and double-quoted '>' inside </script> attributes consumed cleanly"),
+        ('<p>A<style>x</style media="(a > b)">B</p>', [("html:paragraph", "A B")], "quoted '>' inside </style> attribute consumed cleanly"),
+    ):
+        got_leaves = extract_html_leaves_v0(html_case)
+        require(got_leaves == expected_leaves, f"{case_desc}: got {got_leaves}, expected {expected_leaves}")
 
 
 def check_bbox(bbox: list[int], label: str) -> None:
