@@ -817,8 +817,19 @@ def decode_numeric_ref(cp: int) -> str:
     return chr(cp)
 
 
+def ascii_hex_val(ch: str) -> int:
+    o = ord(ch)
+    if 48 <= o <= 57:
+        return o - 48
+    if 97 <= o <= 102:
+        return o - 87
+    if 65 <= o <= 70:
+        return o - 55
+    return -1
+
+
 def consume_charref(src: str, pos: int, in_attr: bool) -> tuple[str, int]:
-    """Consume character reference starting at src[pos] == '&'."""
+    """Consume character reference starting at src[pos] == '&' using strict ASCII digits and saturating accumulation."""
     n = len(src)
     if pos + 1 >= n or src[pos + 1] in ("\t", "\n", "\f", " ", "<", "&"):
         return "&", pos + 1
@@ -828,17 +839,21 @@ def consume_charref(src: str, pos: int, in_attr: bool) -> tuple[str, int]:
         if j < n and src[j] in ("x", "X"):
             is_hex = True
             j += 1
-        start_digits = j
-        if is_hex:
-            while j < n and (src[j].isdigit() or ("a" <= src[j] <= "f") or ("A" <= src[j] <= "F")):
-                j += 1
-        else:
-            while j < n and src[j].isdigit():
-                j += 1
-        if j == start_digits:
+        cp = 0
+        has_digit = False
+        base = 16 if is_hex else 10
+        while j < n:
+            ch = src[j]
+            d = ascii_hex_val(ch) if is_hex else (ord(ch) - 48 if "0" <= ch <= "9" else -1)
+            if d < 0:
+                break
+            has_digit = True
+            cp = cp * base + d
+            if cp > 0x110000:
+                cp = 0x110000
+            j += 1
+        if not has_digit:
             return src[pos:j], j
-        raw_digits = src[start_digits:j]
-        cp = int(raw_digits, 16 if is_hex else 10)
         if j < n and src[j] == ";":
             j += 1
         return decode_numeric_ref(cp), j
@@ -966,114 +981,268 @@ def parse_tag_tail(src: str, pos: int, is_end: bool, initial_name: str) -> tuple
     return None, n
 
 
+def _build_quirky_public_prefixes() -> tuple[str, ...]:
+    out: list[str] = [
+        "+//silmaril//dtd html pro v0r11 19970101//",
+        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//",
+        "-//as//dtd html 3.0 aswedit + extensions//",
+        "-//metrius//dtd metrius presentational//",
+        "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//",
+        "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//",
+        "-//spyglass//dtd html 2.0 extended//",
+        "-//sq//dtd html 2.0 hotmetal + extensions//",
+        "-//w3o//dtd w3 html 3.0//",
+    ]
+    for sfx in (
+        "2.0 level 1", "2.0 level 2", "2.0 strict level 1", "2.0 strict level 2", "2.0 strict", "2.0",
+        "2.1e", "3.0", "3.2 final", "3.2", "3",
+        "level 0", "level 1", "level 2", "level 3",
+        "strict level 0", "strict level 1", "strict level 2", "strict level 3", "strict", "",
+    ):
+        out.append(f"-//ietf//dtd html{(' ' + sfx) if sfx else ''}//")
+    for ver in ("2.0", "3.0"):
+        for kind in ("html strict", "html", "tables"):
+            out.append(f"-//microsoft//dtd internet explorer {ver} {kind}//")
+    for kind in ("html", "strict html"):
+        out.append(f"-//netscape comm. corp.//dtd {kind}//")
+    for kind in ("html 2.0", "html extended 1.0", "html extended relaxed 1.0"):
+        out.append(f"-//o'reilly and associates//dtd {kind}//")
+    for kind in ("hotjava html", "hotjava strict html"):
+        out.append(f"-//sun microsystems corp.//dtd {kind}//")
+    for kind in (
+        "html 3 1995-03-24", "html 3.2 draft", "html 3.2 final", "html 3.2", "html 3.2s draft",
+        "html 4.0 frameset", "html 4.0 transitional",
+        "html experimental 19960712", "html experimental 970421", "w3 html",
+    ):
+        out.append(f"-//w3c//dtd {kind}//")
+    for kind in ("mozilla html 2.0", "mozilla html"):
+        out.append(f"-//webtechs//dtd {kind}//")
+    return tuple(out)
+
+
+QUIRKY_PUBLIC_PREFIXES = _build_quirky_public_prefixes()
+QUIRKY_PUBLIC_EXACT = frozenset({"-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html"})
+QUIRKY_SYSTEM_EXACT = "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
+HTML401_MISSING_SYS_PREFIXES = ("-//w3c//dtd html 4.01 frameset//", "-//w3c//dtd html 4.01 transitional//")
+
+
+def is_quirky_doctype(dt_name: str | None, pub_id: str | None, sys_id: str | None, force_quirks: bool) -> bool:
+    if force_quirks or dt_name != "html":
+        return True
+    if pub_id is not None:
+        pl = ascii_lower(pub_id)
+        if pl in QUIRKY_PUBLIC_EXACT or pl.startswith(QUIRKY_PUBLIC_PREFIXES):
+            return True
+        if sys_id is None and pl.startswith(HTML401_MISSING_SYS_PREFIXES):
+            return True
+    if sys_id is not None and ascii_lower(sys_id) == QUIRKY_SYSTEM_EXACT:
+        return True
+    return False
+
+
 def parse_doctype(src: str, pos: int) -> tuple[tuple[str | None, str | None, str | None, bool], int]:
-    """Parse DOCTYPE after '<!DOCTYPE' (pos right after 'DOCTYPE')."""
+    """Parse DOCTYPE token starting immediately after '<!DOCTYPE' using exact HTML5 DOCTYPE states."""
     n = len(src)
-    if pos >= n:
-        return (None, None, None, True), n
+    dt_name: list[str] | None = None
+    pub_id: list[str] | None = None
+    sys_id: list[str] | None = None
     force_quirks = False
-    while pos < n and src[pos] in ("\t", "\n", "\f", " "):
-        pos += 1
-    if pos >= n:
-        return (None, None, None, True), n
-    if src[pos] == ">":
-        return (None, None, None, True), pos + 1
+    quote = ""
+    st = "doctype"
 
-    name_chars: list[str] = []
-    while pos < n and src[pos] not in ("\t", "\n", "\f", " ", ">"):
-        name_chars.append(ascii_lower_ch(src[pos]))
-        pos += 1
-    dt_name = "".join(name_chars)
-    if pos >= n:
-        return (dt_name, None, None, True), n
-    if src[pos] == ">":
-        return (dt_name, None, None, False), pos + 1
+    def finish(next_pos: int) -> tuple[tuple[str | None, str | None, str | None, bool], int]:
+        return (
+            "".join(dt_name) if dt_name is not None else None,
+            "".join(pub_id) if pub_id is not None else None,
+            "".join(sys_id) if sys_id is not None else None,
+            force_quirks,
+        ), next_pos
 
-    while pos < n and src[pos] in ("\t", "\n", "\f", " "):
-        pos += 1
-    if pos >= n:
-        return (dt_name, None, None, True), n
-    if src[pos] == ">":
-        return (dt_name, None, None, False), pos + 1
-
-    pub_id: str | None = None
-    sys_id: str | None = None
-
-    def read_quoted_id(idx: int) -> tuple[str | None, bool, int]:
-        while idx < n and src[idx] in ("\t", "\n", "\f", " "):
-            idx += 1
-        if idx >= n:
-            return None, True, n
-        if src[idx] == ">":
-            return None, True, idx + 1
-        if src[idx] not in ('"', "'"):
-            # Bogus doctype
-            end_g = src.find(">", idx)
-            return None, True, (n if end_g == -1 else end_g + 1)
-        qt = src[idx]
-        idx += 1
-        start_q = idx
-        while idx < n and src[idx] not in (qt, ">"):
-            idx += 1
-        if idx >= n:
-            return src[start_q:idx], True, n
-        if src[idx] == ">":
-            return src[start_q:idx], True, idx + 1
-        val = src[start_q:idx]
-        idx += 1
-        return val, False, idx
-
-    kw = ascii_lower(src[pos : pos + 6])
-    if kw == "public":
-        pub_id, fq, pos = read_quoted_id(pos + 6)
-        if fq:
-            return (dt_name, pub_id, None, True), pos
-        while pos < n and src[pos] in ("\t", "\n", "\f", " "):
-            pos += 1
-        if pos >= n:
-            return (dt_name, pub_id, None, True), n
-        if src[pos] == ">":
-            return (dt_name, pub_id, None, False), pos + 1
-        if src[pos] in ('"', "'"):
-            sys_id, fq2, pos = read_quoted_id(pos)
-            if fq2:
-                return (dt_name, pub_id, sys_id, True), pos
+    while pos < n:
+        ch = src[pos]
+        if st == "doctype":
+            if ch in ("\t", "\n", "\f", " "):
+                pos += 1
+            st = "before_name"
+        elif st == "before_name":
+            if ch in ("\t", "\n", "\f", " "):
+                pos += 1
+            elif ch == ">":
+                force_quirks = True
+                return finish(pos + 1)
+            else:
+                dt_name = [ascii_lower_ch(ch)]
+                pos += 1
+                st = "name"
+        elif st == "name":
+            if ch in ("\t", "\n", "\f", " "):
+                pos += 1
+                st = "after_name"
+            elif ch == ">":
+                return finish(pos + 1)
+            else:
+                assert dt_name is not None
+                dt_name.append(ascii_lower_ch(ch))
+                pos += 1
+        elif st == "after_name":
+            if ch in ("\t", "\n", "\f", " "):
+                pos += 1
+            elif ch == ">":
+                return finish(pos + 1)
+            elif pos + 6 <= n and ascii_lower(src[pos : pos + 6]) == "public":
+                pos += 6
+                st = "after_pub_kw"
+            elif pos + 6 <= n and ascii_lower(src[pos : pos + 6]) == "system":
+                pos += 6
+                st = "after_sys_kw"
+            else:
+                force_quirks = True
+                st = "bogus"
+        elif st in ("after_pub_kw", "before_pub_id"):
+            if ch in ("\t", "\n", "\f", " "):
+                pos += 1
+                st = "before_pub_id"
+            elif ch in ('"', "'"):
+                quote = ch
+                pub_id = []
+                pos += 1
+                st = "pub_id_q"
+            elif ch == ">":
+                force_quirks = True
+                return finish(pos + 1)
+            else:
+                force_quirks = True
+                st = "bogus"
+        elif st == "pub_id_q":
+            if ch == quote:
+                pos += 1
+                st = "after_pub_id"
+            elif ch == ">":
+                force_quirks = True
+                return finish(pos + 1)
+            else:
+                assert pub_id is not None
+                pub_id.append(ch)
+                pos += 1
+        elif st in ("after_pub_id", "between"):
+            if ch in ("\t", "\n", "\f", " "):
+                pos += 1
+                st = "between"
+            elif ch == ">":
+                return finish(pos + 1)
+            elif ch in ('"', "'"):
+                quote = ch
+                sys_id = []
+                pos += 1
+                st = "sys_id_q"
+            else:
+                force_quirks = True
+                st = "bogus"
+        elif st in ("after_sys_kw", "before_sys_id"):
+            if ch in ("\t", "\n", "\f", " "):
+                pos += 1
+                st = "before_sys_id"
+            elif ch in ('"', "'"):
+                quote = ch
+                sys_id = []
+                pos += 1
+                st = "sys_id_q"
+            elif ch == ">":
+                force_quirks = True
+                return finish(pos + 1)
+            else:
+                force_quirks = True
+                st = "bogus"
+        elif st == "sys_id_q":
+            if ch == quote:
+                pos += 1
+                st = "after_sys_id"
+            elif ch == ">":
+                force_quirks = True
+                return finish(pos + 1)
+            else:
+                assert sys_id is not None
+                sys_id.append(ch)
+                pos += 1
+        elif st == "after_sys_id":
+            if ch in ("\t", "\n", "\f", " "):
+                pos += 1
+            elif ch == ">":
+                return finish(pos + 1)
+            else:
+                # HTML5 after-DOCTYPE-system-identifier transitions to bogus DOCTYPE WITHOUT setting force_quirks!
+                st = "bogus"
         else:
-            end_g = src.find(">", pos)
-            return (dt_name, pub_id, None, True), (n if end_g == -1 else end_g + 1)
-    elif kw == "system":
-        sys_id, fq, pos = read_quoted_id(pos + 6)
-        if fq:
-            return (dt_name, None, sys_id, True), pos
-    else:
-        end_g = src.find(">", pos)
-        return (dt_name, None, None, True), (n if end_g == -1 else end_g + 1)
+            # bogus DOCTYPE state: consume until '>' preserving existing force_quirks flag
+            if ch == ">":
+                return finish(pos + 1)
+            pos += 1
 
-    while pos < n and src[pos] in ("\t", "\n", "\f", " "):
-        pos += 1
-    if pos >= n:
-        return (dt_name, pub_id, sys_id, True), n
-    if src[pos] == ">":
-        return (dt_name, pub_id, sys_id, force_quirks), pos + 1
-    end_g = src.find(">", pos)
-    return (dt_name, pub_id, sys_id, True), (n if end_g == -1 else end_g + 1)
+    if st != "bogus":
+        force_quirks = True
+    return finish(n)
 
 
 def parse_comment(src: str, pos: int) -> tuple[str, int]:
-    """Parse HTML comment starting right after '<!--'."""
+    """Parse HTML comment starting immediately after '<!--' using exact 6-state HTML5 comment transitions."""
     n = len(src)
-    if pos < n and src[pos] == ">":
-        return "", pos + 1
-    if pos + 1 < n and src[pos : pos + 2] == "->":
-        return "", pos + 2
     chars: list[str] = []
+    st = "start"
     while pos < n:
-        if src.startswith("-->", pos):
-            return "".join(chars), pos + 3
-        if src.startswith("--!>", pos):
-            return "".join(chars), pos + 4
-        chars.append(src[pos])
-        pos += 1
+        ch = src[pos]
+        if st == "start":
+            if ch == "-":
+                st = "start_dash"
+                pos += 1
+            elif ch == ">":
+                return "", pos + 1
+            else:
+                st = "comment"
+        elif st == "start_dash":
+            if ch == "-":
+                st = "end"
+                pos += 1
+            elif ch == ">":
+                return "", pos + 1
+            else:
+                chars.append("-")
+                st = "comment"
+        elif st == "comment":
+            if ch == "-":
+                st = "end_dash"
+            else:
+                chars.append(ch)
+            pos += 1
+        elif st == "end_dash":
+            if ch == "-":
+                st = "end"
+                pos += 1
+            else:
+                chars.append("-")
+                st = "comment"
+        elif st == "end":
+            if ch == ">":
+                return "".join(chars), pos + 1
+            if ch == "!":
+                st = "end_bang"
+                pos += 1
+            elif ch == "-":
+                chars.append("-")
+                pos += 1
+            else:
+                chars.append("--")
+                st = "comment"
+        else:
+            # end_bang
+            if ch == "-":
+                chars.append("--!")
+                st = "end_dash"
+                pos += 1
+            elif ch == ">":
+                return "".join(chars), pos + 1
+            else:
+                chars.append("--!")
+                st = "comment"
     return "".join(chars), n
 
 
@@ -1602,23 +1771,8 @@ class Html5DocumentParser:
         if tok_kind == "doctype":
             if self.mode == "initial":
                 dt_name, pub_id, sys_id, fq = tok_val  # type: ignore[misc]
-                if fq or dt_name != "html" or pub_id is not None or (sys_id is not None and sys_id != "about:legacy-compat"):
-                    # Accurate enough for html vs legacy quirks trigger; check standard HTML5 doctype
-                    if fq or dt_name != "html":
-                        self.quirks = True
-                    elif pub_id is not None:
-                        pl = ascii_lower(pub_id)
-                        if pl in ("-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html") or any(
-                            pl.startswith(px)
-                            for px in (
-                                "-//ietf//dtd html", "-//microsoft//dtd internet explorer", "-//netscape",
-                                "-//w3c//dtd html 3", "-//w3c//dtd html 4.0 transitional", "-//w3c//dtd html 4.0 frameset",
-                                "-//w3c//dtd w3 html", "-//webtechs//", "-//sun microsystems", "-//softquad", "-//spyglass",
-                            )
-                        ) or (sys_id is None and pl.startswith(("-//w3c//dtd html 4.01 transitional//", "-//w3c//dtd html 4.01 frameset//"))):
-                            self.quirks = True
-                    elif sys_id is not None and ascii_lower(sys_id) == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd":
-                        self.quirks = True
+                if is_quirky_doctype(dt_name, pub_id, sys_id, fq):
+                    self.quirks = True
                 self._append_child(self.doc, self._make_node("doctype"))
                 self.mode = "before_html"
             return
@@ -2867,16 +3021,17 @@ HTML_EXCLUDED_TAGS = frozenset({"script", "style", "noscript", "template"})
 def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
     doc = Html5DocumentParser().parse(raw_html)
 
-    def find_first_body(node: DomNode) -> DomNode | None:
-        if node.kind == "el":
-            if node.name in HTML_EXCLUDED_TAGS:
-                return None
-            if node.name == "body":
-                return node
-        for ch in node.children:
-            found = find_first_body(ch)
-            if found is not None:
-                return found
+    def find_first_body(root: DomNode) -> DomNode | None:
+        search_stack: list[DomNode] = [root]
+        while search_stack:
+            cur = search_stack.pop()
+            if cur.kind == "el":
+                if cur.name in HTML_EXCLUDED_TAGS:
+                    continue
+                if cur.name == "body":
+                    return cur
+            for ch in reversed(cur.children):
+                search_stack.append(ch)
         return None
 
     selected_root = find_first_body(doc) or doc
@@ -3637,6 +3792,23 @@ def verify_fixed_point_geometry_vectors() -> None:
         ('<p>A<noscript>x</noscript foo=">">B</p>', [("html:paragraph", "A B")], "double-quoted '>' inside </noscript> attribute must not terminate end tag early"),
         ('<p>A<script>x</script bar=\'>\' baz=">">B</p>', [("html:paragraph", "A B")], "single- and double-quoted '>' inside </script> attributes consumed cleanly"),
         ('<p>A<style>x</style media="(a > b)">B</p>', [("html:paragraph", "A B")], "quoted '>' inside </style> attribute consumed cleanly"),
+        # Strict ASCII numeric character references & saturating large-digit accumulation (no Unicode digit decoding or 4300-digit ValueError)
+        ("<p>&#٦٥;</p>", [("html:paragraph", "&#٦٥;")], "Arabic-Indic digits in decimal charref remain literal text"),
+        ("<p>&#x４１;</p>", [("html:paragraph", "&#x４１;")], "fullwidth digits in hex charref remain literal text"),
+        ("<p>&#²;</p>", [("html:paragraph", "&#²;")], "Unicode superscript digit in numeric charref remains literal text without ValueError"),
+        ("<p>&#١٢٨٥١٢;</p>", [("html:paragraph", "&#١٢٨٥١٢;")], "non-ASCII decimal digits never decode to emoji"),
+        ("<p>X&#١;&#x１２;Y</p>", [("html:paragraph", "X&#١;&#x１２;Y")], "non-ASCII numeric charrefs never drop text via control-char hygiene"),
+        ("<p>&#" + ("9" * 4301) + ";</p>", [("html:paragraph", "\ufffd")], "4301-digit decimal charref saturates to U+FFFD without ValueError"),
+        ("<p>&#" + ("0" * 4301) + "65;</p>", [("html:paragraph", "A")], "4301 leading zeros before 65 decodes to 'A' without ValueError"),
+        ("<p>&#x" + ("0" * 4301) + "41;</p>", [("html:paragraph", "A")], "4301 leading zeros before hex 41 decodes to 'A' without ValueError"),
+        ("<p>&#x" + ("F" * 4301) + ";</p>", [("html:paragraph", "\ufffd")], "4301-digit hex charref saturates to U+FFFD without ValueError"),
+        # Exact HTML5 DOCTYPE quirks-mode public/system triggers & bogus-DOCTYPE force-quirks flag transitions
+        ('<!DOCTYPE html PUBLIC "-//AdvaSoft Ltd//DTD HTML 3.0 asWedit + extensions//EN"><p>A<table></table>B</p>', [("html:paragraph", "A B")], "AdvaSoft legacy PUBLIC prefix enables quirks mode so <table> does not close <p>"),
+        ('<!DOCTYPE html PUBLIC "-//W3C//DTD HTML Experimental 970421//EN"><p>A<table></table>B</p>', [("html:paragraph", "A B")], "W3C Experimental 970421 PUBLIC prefix enables quirks mode"),
+        ('<!DOCTYPE html PUBLIC "-//netscapex"><p>A<table></table>B</p>', [("html:paragraph", "A")], "unknown '-//netscapex' PUBLIC id does not false-match Netscape quirks prefix"),
+        ('<!DOCTYPE html PUBLIC "-//IETF//DTD HTMLbogus//EN"><p>A<table></table>B</p>', [("html:paragraph", "A")], "unknown '-//IETF//DTD HTMLbogus//EN' PUBLIC id does not false-match IETF quirks prefix"),
+        ('<!DOCTYPE html PUBLIC "x" "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"><p>A<table></table>B</p>', [("html:paragraph", "A B")], "IBM transitional SYSTEM id triggers quirks mode independently of unrelated PUBLIC id"),
+        ('<!DOCTYPE html SYSTEM "x" junk><p>A<table></table>B</p>', [("html:paragraph", "A")], "trailing junk after completed SYSTEM id enters bogus DOCTYPE without setting force-quirks"),
     ):
         got_leaves = extract_html_leaves_v0(html_case)
         require(got_leaves == expected_leaves, f"{case_desc}: got {got_leaves}, expected {expected_leaves}")
