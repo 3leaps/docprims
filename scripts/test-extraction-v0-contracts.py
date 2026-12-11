@@ -665,19 +665,22 @@ def decode_and_admit_xlsx_row_xml(
             is_el = c_el.find("is")
             if is_el is not None:
                 parts: list[str] = []
-                for child in is_el:
-                    if child.tag == "rPh":
+                is_stack: list[ET.Element] = [is_el]
+                while is_stack:
+                    cur_is = is_stack.pop()
+                    local_nm = cur_is.tag.rsplit("}", 1)[-1]
+                    if local_nm == "rPh":
                         continue
-                    if child.tag == "t":
-                        parts.append(child.text or "")
-                    else:
-                        for t_desc in child.iter("t"):
-                            parts.append(t_desc.text or "")
+                    if local_nm == "t":
+                        parts.append(cur_is.text or "")
+                        continue
+                    for ch_is in reversed(list(cur_is)):
+                        is_stack.append(ch_is)
                 raw_val = "".join(parts)
         elif ctype == "b":
             v_el = c_el.find("v")
             v_txt = (v_el.text or "") if v_el is not None else ""
-            low = v_txt.strip().lower()
+            low = ascii_lower(v_txt.strip(TRIM_WS))
             raw_val = "TRUE" if low in ("1", "true") else ("FALSE" if low in ("0", "false") else v_txt)
         else:
             v_el = c_el.find("v")
@@ -1355,6 +1358,7 @@ class Html5DocumentParser:
         self.ignore_lf = False
         self.foster_parenting = False
         self.pending_table_text: list[str] = []
+        self._dispatch_stack: list[tuple[str, object, object, object]] = []
         self.tok_state = "DATA"
         self.last_start_tag = ""
 
@@ -1793,15 +1797,31 @@ class Html5DocumentParser:
 
     def _foster_in_body(self, tok_kind: str, tok_val: object) -> None:
         prev = self.foster_parenting
+        self._dispatch_stack.append(("set_foster", prev, None, None))
         self.foster_parenting = True
         self._dispatch_mode("in_body", tok_kind, tok_val)
-        self.foster_parenting = prev
 
     def _close_cell(self) -> None:
         self._gen_implied()
         self._pop_until_html({"td", "th"})
         self._clear_fmt_to_marker()
         self.mode = "in_row"
+
+    def _dispatch_mode(self, mode: str, tok_kind: str, tok_val: object) -> None:
+        self._dispatch_stack.append(("step", mode, tok_kind, tok_val))
+
+    def _run_dispatch_loop(self) -> None:
+        while self._dispatch_stack:
+            op, arg1, arg2, arg3 = self._dispatch_stack.pop()
+            if op == "set_foster":
+                self.foster_parenting = bool(arg1)
+            elif op == "remove_head":
+                if isinstance(arg1, DomNode) and arg1 in self.open_elems:
+                    self.open_elems.remove(arg1)
+            elif op == "set_mode":
+                self.mode = str(arg1)
+            else:
+                self._step_mode(str(arg1), str(arg2), arg3)
 
     def process_token(self, tok_kind: str, tok_val: object) -> None:
         if self.ignore_lf:
@@ -1825,9 +1845,11 @@ class Html5DocumentParser:
 
         if self._is_foreign_token(tok_kind, tok_val):
             self._step_foreign(tok_kind, tok_val)
+            self._run_dispatch_loop()
             return
 
         self._dispatch_mode(self.mode, tok_kind, tok_val)
+        self._run_dispatch_loop()
 
     def _split_leading_ws(self, s: str) -> tuple[str, str]:
         i = 0
@@ -1835,21 +1857,21 @@ class Html5DocumentParser:
             i += 1
         return s[:i], s[i:]
 
-    def _dispatch_mode(self, mode: str, tok_kind: str, tok_val: object) -> None:
+    def _step_mode(self, mode: str, tok_kind: str, tok_val: object) -> None:
         if mode == "in_table_text":
             if tok_kind == "chars":
                 self.pending_table_text.append(str(tok_val))
                 return
             joined = "".join(self.pending_table_text)
             self.pending_table_text.clear()
-            if any(c not in ("\t", "\n", "\f", "\r", " ") for c in joined):
-                self._foster_in_body("chars", joined)
-            else:
-                self._append_text(joined)
             orig = self.orig_mode or "in_table"
             self.orig_mode = None
             self.mode = orig
             self._dispatch_mode(orig, tok_kind, tok_val)
+            if any(c not in ("\t", "\n", "\f", "\r", " ") for c in joined):
+                self._foster_in_body("chars", joined)
+            else:
+                self._append_text(joined)
             return
 
         if mode == "initial":
@@ -2001,10 +2023,9 @@ class Html5DocumentParser:
                         return
                     if t.name in ("base", "basefont", "bgsound", "link", "meta", "noframes", "script", "style", "template", "title"):
                         assert self.head_elem is not None
+                        self._dispatch_stack.append(("remove_head", self.head_elem, None, None))
                         self.open_elems.append(self.head_elem)
                         self._dispatch_mode("in_head", tok_kind, t)
-                        if self.head_elem in self.open_elems:
-                            self.open_elems.remove(self.head_elem)
                         return
                     if t.name == "head":
                         return
@@ -2659,12 +2680,14 @@ class Html5DocumentParser:
         if mode == "after_body":
             if tok_kind == "chars":
                 ws, rest = self._split_leading_ws(str(tok_val))
+                if not rest:
+                    if ws:
+                        self._dispatch_mode("in_body", "chars", ws)
+                    return
+                self._dispatch_mode("in_body", "chars", rest)
+                self._dispatch_stack.append(("set_mode", "in_body", None, None))
                 if ws:
                     self._dispatch_mode("in_body", "chars", ws)
-                if not rest:
-                    return
-                self.mode = "in_body"
-                self._dispatch_mode("in_body", "chars", rest)
                 return
             if tok_kind == "comment":
                 self._append_comment(str(tok_val), parent=self.open_elems[0])
@@ -2744,12 +2767,14 @@ class Html5DocumentParser:
                 return
             if tok_kind == "chars":
                 ws, rest = self._split_leading_ws(str(tok_val))
+                if not rest:
+                    if ws:
+                        self._dispatch_mode("in_body", "chars", ws)
+                    return
+                self._dispatch_mode("in_body", "chars", rest)
+                self._dispatch_stack.append(("set_mode", "in_body", None, None))
                 if ws:
                     self._dispatch_mode("in_body", "chars", ws)
-                if not rest:
-                    return
-                self.mode = "in_body"
-                self._dispatch_mode("in_body", "chars", rest)
                 return
             if tok_kind == "tag" and isinstance(tok_val, TagTok) and not tok_val.is_end and tok_val.name == "html":
                 self._dispatch_mode("in_body", tok_kind, tok_val)
@@ -5738,11 +5763,13 @@ def check_ok_bundle_semantics(
                     budgets=budgets,
                 )
         elif fmt_kind in ("markdown", "html"):
-            if fmt_kind == "html" and total_cand_leaves >= 1:
-                # Any HTML document with >= 1 B_html candidate leaf constructs `<html>` (1) -> `<body>` (2) -> `B_html` (>= 3)
+            if fmt_kind == "html":
+                # Every HTML document constructs implicit `<html>` (1) -> `<head>` (2) + `<body>` (2),
+                # and any HTML document with >= 1 B_html candidate leaf reaches depth >= 3!
+                min_html_depth = 3 if total_cand_leaves >= 1 else 2
                 require(
-                    budgets["max_object_depth"] >= 3,
-                    f"{stem}: HTML with >= 1 candidate leaf requires max_object_depth >= 3, got {budgets['max_object_depth']}",
+                    budgets["max_object_depth"] >= min_html_depth,
+                    f"{stem}: HTML bundle requires max_object_depth >= {min_html_depth}, got {budgets['max_object_depth']}",
                 )
             # Markdown CommonMark 4-space tab-stop expansion (0x09 -> up to 4 UTF-8 bytes) and HTML NUL/named-entity
             # expansion (0x00 -> 3-byte U+FFFD, &nGt; -> 5 UTF-8 bytes from 5 raw bytes) bound emitted UTF-8 per raw input byte,
@@ -8425,13 +8452,76 @@ def main() -> None:
             "HTML within max_object_depth=6 truncates cleanly to [('html:paragraph', 'First')]",
         )
 
-    # HTML bundle with >= 1 candidate leaf cannot pass check_ok_bundle_semantics with max_object_depth=2
+    # HTML bundle with >= 1 candidate leaf cannot pass check_ok_bundle_semantics with max_object_depth=2,
+    # and empty/0-leaf HTML bundle cannot pass check_ok_bundle_semantics with max_object_depth=1!
     bad_html_depth2_lim = copy.deepcopy(def_lim)
     bad_html_depth2_lim["budgets"]["max_object_depth"] = 2  # type: ignore[index]
     assert_semantic_failure(
         lambda: check_ok_bundle_semantics("html-depth2-bad", nul_html_rec, nul_html_doc, bad_html_depth2_lim),
         "HTML with emitted leaf cannot succeed at max_object_depth=2",
         expected_substr="max_object_depth >= 3",
+    )
+    empty_html_doc_ok: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "complete", "reasons": []},
+        "text": "",
+        "blocks": [],
+    }
+    empty_html_rec_ok: dict[str, object] = copy.deepcopy(nul_html_rec)
+    empty_html_rec_ok["input_bytes"] = 0
+    html_depth2_ok_lim = copy.deepcopy(def_lim)
+    html_depth2_ok_lim["budgets"]["max_object_depth"] = 2  # type: ignore[index]
+    check_ok_bundle_semantics("empty-html-depth2-ok", empty_html_rec_ok, empty_html_doc_ok, html_depth2_ok_lim)
+    for ovf_pol in ("refuse", "truncate_partial"):
+        bad_html_depth1_lim = copy.deepcopy(def_lim)
+        bad_html_depth1_lim["output_overflow"] = ovf_pol
+        bad_html_depth1_lim["budgets"]["max_object_depth"] = 1  # type: ignore[index]
+        assert_semantic_failure(
+            lambda l=bad_html_depth1_lim: check_ok_bundle_semantics("empty-html-depth1-bad", empty_html_rec_ok, empty_html_doc_ok, l),
+            f"empty HTML bundle under {ovf_pol} cannot succeed at max_object_depth=1 (implicit head/body reach depth 2)",
+            expected_substr="max_object_depth >= 2",
+        )
+        for zero_leaf_html in ("", "<!-- comment -->", "<script>1</script>", "<div></div>"):
+            assert_semantic_failure(
+                lambda s=zero_leaf_html, pol=ovf_pol: extract_and_admit_html_v0(
+                    s, max_object_depth=1, max_blocks=0, max_output_bytes=0, overflow_policy=pol
+                ),
+                f"zero-leaf HTML {zero_leaf_html!r} under {ovf_pol} must fail max_object_depth=1",
+                expected_substr="limit_exceeded: max_object_depth",
+            )
+
+    # Iterative EOF template unwinding controls: 1,100 unclosed `<template>`s and 600 `<template><p>`s must
+    # deterministically refuse with `limit_exceeded: max_object_depth` (never RecursionError) under both overflow policies!
+    for deep_tpl_html in (
+        "<template>" * 1100,
+        "<p>Early</p>" + ("<template>" * 1100),
+        ("<template>" * 1100) + "Inner",
+        "<body>" + ("<template><p>" * 600),
+        "<p>Early</p><body>" + ("<template><p>" * 600),
+    ):
+        for ovf_pol, mb_cap, mo_cap in (("refuse", 50_000, 52_428_800), ("truncate_partial", 1, 5), ("truncate_partial", 0, 0)):
+            assert_semantic_failure(
+                lambda s=deep_tpl_html, pol=ovf_pol, mb=mb_cap, mo=mo_cap: extract_and_admit_html_v0(
+                    s, max_object_depth=64, max_blocks=mb, max_output_bytes=mo, overflow_policy=pol
+                ),
+                f"deep unclosed <template> chain (len={len(deep_tpl_html)}) under {ovf_pol} must refuse max_object_depth without RecursionError",
+                expected_substr="limit_exceeded: max_object_depth",
+            )
+
+    # XLSX ASCII trim-whitespace boolean decoding (`TRIM_WS` only) and nested `<rPh>` phonetic-guide pruning controls (§2.2)
+    require(
+        decode_xlsx_row_xml('<row><c r="A1" t="b"><v> \t\ntRuE\n </v></c><c r="B1" t="b"><v> 0 </v></c></row>') == ["TRUE", "FALSE"],
+        "XLSX t='b' trims ASCII TRIM_WS and case-folds ASCII true/false/1/0",
+    )
+    require(
+        decode_xlsx_row_xml('<row><c r="A1" t="b"><v>&#xA0;true&#xA0;</v></c><c r="B1" t="b"><v>&#x2003;0&#x2003;</v></c></row>')
+        == ["\u00a0true\u00a0", "\u20030\u2003"],
+        "XLSX t='b' preserves non-TRIM_WS Unicode whitespace (U+00A0, U+2003) verbatim without boolean coercion",
+    )
+    require(
+        decode_xlsx_row_xml('<row><c r="A1" t="inlineStr"><is><r><t>Visible</t><rPh><t>Hidden</t></rPh></r><rPh><r><t>AlsoHidden</t></r></rPh></is></c></row>')
+        == ["Visible"],
+        "XLSX t='inlineStr' prunes <rPh> phonetic subtrees at any descendant nesting depth",
     )
 
     # XLSX strict ASCII integer/column accumulation & XML/DOCX/XLSX DOCTYPE/ENTITY rejection negative controls
