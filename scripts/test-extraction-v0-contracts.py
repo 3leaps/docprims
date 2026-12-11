@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 
 REPO = Path(__file__).resolve().parents[1]
 BASE = REPO / "schemas/docprims-extraction/v0"
@@ -550,13 +551,70 @@ def assemble_line_with_space_midpoints(
 
 
 def parse_col_1based(cell_ref: str) -> int:
-    m = re.match(r"^([A-Z]+)[0-9]+$", cell_ref)
-    require(m is not None, f"malformed: invalid_xml bad cell ref {cell_ref!r}")
+    m = re.match(r"\A([A-Z]+)[1-9][0-9]*\Z", cell_ref)
+    require(m is not None, "malformed: invalid_xml bad cell ref")
     col = 0
     for ch in m.group(1):  # type: ignore[union-attr]
-        col = col * 26 + (ord(ch) - ord("A") + 1)
-    require(1 <= col <= 16384, f"malformed: invalid_xml column out of range {col}")
+        col = col * 26 + (ord(ch) - 64)
+        require(col <= 16384, "malformed: invalid_xml column out of range (> 16384)")
     return col
+
+
+def parse_ascii_nonneg_xml_int(raw: str, upper_exclusive: int) -> int:
+    s = raw.strip(" \t\r\n")
+    require(len(s) >= 1, "malformed: invalid_xml empty shared-string index")
+    acc = 0
+    for ch in s:
+        require("0" <= ch <= "9", "malformed: invalid_xml non-ASCII shared-string index")
+        acc = acc * 10 + (ord(ch) - 48)
+        require(acc < upper_exclusive, "malformed: invalid_xml out-of-range shared-string index")
+    return acc
+
+
+def verify_strict_xml_and_depth(xml_text: str, max_object_depth: int | None = None) -> int:
+    """Validate XML 1.0 text in a single streaming Expat pass: reject any <!DOCTYPE or <!ENTITY
+    declaration (bare, internal subset, unused, or external SYSTEM/PUBLIC) with `malformed: invalid_xml`
+    before entity registration/expansion while allowing declaration-like strings inside comments/CDATA,
+    and enforce 1-based element nesting depth (`root == depth 1`) when `max_object_depth` is given."""
+    depth = 0
+    max_seen = 0
+    parser = expat.ParserCreate("UTF-8")
+
+    def forbid_decl(*_args: object) -> None:
+        raise ControlFailure("malformed: invalid_xml (DOCTYPE/ENTITY declaration prohibited)")
+
+    def on_start(_name: str, _attrs: dict[str, str]) -> None:
+        nonlocal depth, max_seen
+        depth += 1
+        if max_object_depth is not None and depth > max_object_depth:
+            raise ControlFailure(f"limit_exceeded: max_object_depth ({depth} > {max_object_depth})")
+        if depth > max_seen:
+            max_seen = depth
+
+    def on_end(_name: str) -> None:
+        nonlocal depth
+        depth -= 1
+
+    parser.StartDoctypeDeclHandler = forbid_decl
+    parser.EntityDeclHandler = forbid_decl
+    parser.UnparsedEntityDeclHandler = forbid_decl
+    parser.NotationDeclHandler = forbid_decl
+    parser.ExternalEntityRefHandler = lambda *_a: 0
+    parser.StartElementHandler = on_start
+    parser.EndElementHandler = on_end
+    try:
+        parser.Parse(xml_text, True)
+    except expat.ExpatError as exc:
+        raise ControlFailure(f"malformed: invalid_xml ({exc})") from exc
+    return max_seen
+
+
+def strict_xml_fromstring(xml_text: str, max_object_depth: int | None = None) -> ET.Element:
+    verify_strict_xml_and_depth(xml_text, max_object_depth=max_object_depth)
+    try:
+        return ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ControlFailure(f"malformed: invalid_xml ({exc})") from exc
 
 
 def prepare_shared_strings(raw_entries: list[str]) -> list[tuple[str, int, bool]]:
@@ -580,7 +638,7 @@ def decode_and_admit_xlsx_row_xml(
 ) -> tuple[list[str] | None, bool, int]:
     """Decode <row> with pre-materialization shared-string byte accounting.
     Returns (cells_or_None, truncated_stop, copied_shared_bytes)."""
-    root = ET.fromstring(row_xml)
+    root = strict_xml_fromstring(row_xml)
     prev_col = 0
     # Store lightweight descriptors: col -> (is_shared, index_or_str, utf8_len, has_non_ws)
     descriptors: dict[int, tuple[bool, int | str, int, bool]] = {}
@@ -594,12 +652,10 @@ def decode_and_admit_xlsx_row_xml(
         prev_col = col
         ctype = c_el.get("t", "n")
         if ctype == "s":
+            require(shared_table is not None, "malformed: invalid_xml missing sharedStrings table")
             v_el = c_el.find("v")
-            idx = int((v_el.text or "").strip()) if v_el is not None else -1
-            require(
-                shared_table is not None and 0 <= idx < len(shared_table),
-                f"malformed: invalid_xml out-of-range shared string {idx}",
-            )
+            require(v_el is not None and v_el.text is not None, "malformed: invalid_xml missing <v> on t='s' cell")
+            idx = parse_ascii_nonneg_xml_int(v_el.text or "", len(shared_table))  # type: ignore[arg-type]
             _, s_len, s_non_ws = shared_table[idx]  # type: ignore[index]
             descriptors[col] = (True, idx, s_len, s_non_ws)
             continue
@@ -706,12 +762,13 @@ def check_normalized_ooxml_part(part: str, required_prefix: str, label: str) -> 
 
 
 def decode_docx_paragraphs_xml(xml_fragment: str) -> list[str]:
-    """Boundary-aware DOCX <w:p> extraction: flushes outer <w:p> buffer at nested <w:txbxContent><w:p> start
-    and resumes/flushes at outer </w:p> so paragraphs never interleave (§2.2)."""
+    """Boundary-aware DOCX <w:p> extraction: rejects DOCTYPE/ENTITY declarations before parsing,
+    flushes outer <w:p> buffer at nested <w:txbxContent><w:p> start, and resumes/flushes at outer
+    </w:p> using an iterative traversal stack so paragraphs never interleave (§1.4, §2.2)."""
     ns_w = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     p_tag = f"{ns_w}p"
     skipped = {f"{ns_w}del", f"{ns_w}moveFrom", f"{ns_w}instrText"}
-    root = ET.fromstring(xml_fragment)
+    root = strict_xml_fromstring(xml_fragment)
     emitted: list[str] = []
     p_stack: list[list[str]] = []
 
@@ -723,41 +780,43 @@ def decode_docx_paragraphs_xml(xml_fragment: str) -> list[str]:
         if cleaned != "":
             emitted.append(cleaned)
 
-    def walk(el: ET.Element) -> None:
+    stack: list[tuple[str, ET.Element]] = [("enter", root)]
+    while stack:
+        action, el = stack.pop()
+        if action == "exit_p":
+            flush_buf(p_stack.pop())
+            continue
         if el.tag in skipped:
-            return
+            continue
         if el.tag == p_tag:
-            # Flush any open outer paragraph prefix before entering nested <w:p>
             if p_stack:
                 flush_buf(p_stack[-1])
             p_stack.append([])
-            for ch in el:
-                walk(ch)
-            flush_buf(p_stack.pop())
-            return
+            stack.append(("exit_p", el))
+            for ch in reversed(list(el)):
+                stack.append(("enter", ch))
+            continue
         if p_stack:
             cur = p_stack[-1]
             if el.tag == f"{ns_w}t":
                 cur.append(el.text or "")
-                return
+                continue
             if el.tag == f"{ns_w}tab":
                 cur.append("\t")
-                return
+                continue
             if el.tag in (f"{ns_w}br", f"{ns_w}cr"):
                 cur.append("\n")
-                return
+                continue
             if el.tag == f"{ns_w}noBreakHyphen":
                 cur.append("-")
-                return
+                continue
             if el.tag == f"{ns_w}softHyphen":
                 cur.append("\u00ad")
-                return
+                continue
             if el.tag == f"{ns_w}sym":
-                return
-        for ch in el:
-            walk(ch)
-
-    walk(root)
+                continue
+        for ch in reversed(list(el)):
+            stack.append(("enter", ch))
     return emitted
 
 
@@ -767,20 +826,7 @@ def decode_docx_paragraph_xml(p_xml: str) -> str | None:
 
 
 def check_xml_depth_1based(xml_text: str, max_object_depth: int) -> int:
-    depth = 0
-    max_seen = 0
-    parser = ET.XMLPullParser(events=("start", "end"))
-    parser.feed(xml_text)
-    parser.close()
-    for event, _ in parser.read_events():
-        if event == "start":
-            depth += 1
-            require(depth <= max_object_depth, f"limit_exceeded: max_object_depth ({depth} > {max_object_depth})")
-            if depth > max_seen:
-                max_seen = depth
-        elif event == "end":
-            depth -= 1
-    return max_seen
+    return verify_strict_xml_and_depth(xml_text, max_object_depth=max_object_depth)
 
 
 HTML5_ENTITIES = html.entities.html5
@@ -3018,8 +3064,42 @@ HTML_CANDIDATE_BLOCK_KINDS = {
 HTML_EXCLUDED_TAGS = frozenset({"script", "style", "noscript", "template"})
 
 
-def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
+def check_html_dom_depth_1based(doc: DomNode, max_object_depth: int) -> int:
+    """Enforce 1-based element nesting depth (`root <html> == depth 1`, `<template>` fragment transparent)
+    across the entire finalized HTML5 DOM tree (including `<head>`, `<body>`, foster-parented subtrees,
+    and excluded subtrees) prior to Phase-5 leaf traversal and admission (§1.4, §5.2)."""
+    max_seen = 0
+    depth_stack: list[tuple[DomNode, int]] = [(doc, 0)]
+    while depth_stack:
+        cur, parent_depth = depth_stack.pop()
+        if cur.kind == "el":
+            cur_depth = parent_depth + 1
+            require(cur_depth <= max_object_depth, f"limit_exceeded: max_object_depth ({cur_depth} > {max_object_depth})")
+            if cur_depth > max_seen:
+                max_seen = cur_depth
+            for ch in reversed(cur.children):
+                depth_stack.append((ch, cur_depth))
+        elif cur.kind in ("doc", "frag"):
+            for ch in reversed(cur.children):
+                depth_stack.append((ch, parent_depth))
+    return max_seen
+
+
+def extract_and_admit_html_v0(
+    raw_html: str,
+    *,
+    max_object_depth: int = 64,
+    max_blocks: int = 50_000,
+    max_output_bytes: int = 52_428_800,
+    overflow_policy: str = "refuse",
+) -> tuple[list[tuple[str, str]], bool]:
+    """Execute tree-constructed HTML extraction and Phase-5 finalized-DOM leaf admission (§1.4, §2.2, §5.2):
+    1. Parse the bounded UTF-8 input to a finalized WHATWG HTML5 DOM tree.
+    2. Enforce `max_object_depth` (`root <html> == depth 1`) across the entire finalized DOM tree BEFORE leaf admission.
+    3. Walk `selected_root` in finalized DOM pre-order and admit non-empty candidate leaves atomically, stopping
+       DOM leaf traversal immediately upon the first rejected leaf under `truncate_partial`."""
     doc = Html5DocumentParser().parse(raw_html)
+    check_html_dom_depth_1based(doc, max_object_depth)
 
     def find_first_body(root: DomNode) -> DomNode | None:
         search_stack: list[DomNode] = [root]
@@ -3036,12 +3116,32 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
 
     selected_root = find_first_body(doc) or doc
     leaves: list[tuple[str, str]] = []
+    emitted_bytes = 0
+    truncated = False
     b_stack: list[list[object]] = []
     pre_depth = 0
 
-    def flush_top() -> None:
+    def admit_candidate(kind: str, cleaned: str) -> bool:
+        nonlocal emitted_bytes, truncated
+        sep_bytes = 0 if not leaves else 1
+        cand_bytes = len(cleaned.encode("utf-8"))
+        if len(leaves) + 1 > max_blocks:
+            if overflow_policy == "refuse":
+                raise ControlFailure("limit_exceeded: max_blocks")
+            truncated = True
+            return False
+        if emitted_bytes + sep_bytes + cand_bytes > max_output_bytes:
+            if overflow_policy == "refuse":
+                raise ControlFailure("limit_exceeded: max_output_bytes")
+            truncated = True
+            return False
+        leaves.append((kind, cleaned))
+        emitted_bytes += sep_bytes + cand_bytes
+        return True
+
+    def flush_top() -> bool:
         if not b_stack:
-            return
+            return True
         top = b_stack[-1]
         kind = str(top[1])
         buf = filter_hygiene(str(top[2]))
@@ -3049,11 +3149,12 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
         if kind == "html:code":
             cleaned = buf.lstrip("\n").rstrip(TRIM_WS)
             if cleaned.strip(TRIM_WS) != "":
-                leaves.append((kind, cleaned))
+                return admit_candidate(kind, cleaned)
         else:
             cleaned = buf.strip(TRIM_WS)
             if cleaned != "":
-                leaves.append((kind, cleaned))
+                return admit_candidate(kind, cleaned)
+        return True
 
     walk_stack: list[tuple[str, object]] = [("enter", selected_root)]
     while walk_stack:
@@ -3064,10 +3165,12 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
                 if t == "pre":
                     pre_depth -= 1
                     if pre_depth == 0 and b_stack and b_stack[-1][0] == "pre":
-                        flush_top()
+                        if not flush_top():
+                            break
                         b_stack.pop()
             elif t in HTML_CANDIDATE_BLOCK_KINDS and b_stack and b_stack[-1][0] == t:
-                flush_top()
+                if not flush_top():
+                    break
                 b_stack.pop()
             continue
 
@@ -3114,7 +3217,8 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
                     pushed_block = True
             elif t in HTML_CANDIDATE_BLOCK_KINDS:
                 if b_stack:
-                    flush_top()
+                    if not flush_top():
+                        break
                 b_stack.append([t, HTML_CANDIDATE_BLOCK_KINDS[t], ""])
                 if t == "pre":
                     pre_depth = 1
@@ -3125,6 +3229,11 @@ def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
         for ch in reversed(node.children):
             walk_stack.append(("enter", ch))
 
+    return leaves, truncated
+
+
+def extract_html_leaves_v0(raw_html: str) -> list[tuple[str, str]]:
+    leaves, _ = extract_and_admit_html_v0(raw_html)
     return leaves
 
 
@@ -5629,6 +5738,12 @@ def check_ok_bundle_semantics(
                     budgets=budgets,
                 )
         elif fmt_kind in ("markdown", "html"):
+            if fmt_kind == "html" and total_cand_leaves >= 1:
+                # Any HTML document with >= 1 B_html candidate leaf constructs `<html>` (1) -> `<body>` (2) -> `B_html` (>= 3)
+                require(
+                    budgets["max_object_depth"] >= 3,
+                    f"{stem}: HTML with >= 1 candidate leaf requires max_object_depth >= 3, got {budgets['max_object_depth']}",
+                )
             # Markdown CommonMark 4-space tab-stop expansion (0x09 -> up to 4 UTF-8 bytes) and HTML NUL/named-entity
             # expansion (0x00 -> 3-byte U+FFFD, &nGt; -> 5 UTF-8 bytes from 5 raw bytes) bound emitted UTF-8 per raw input byte,
             # while separating k >= 2 blocks requires >= k - 1 block-delimiter bytes.
@@ -8244,6 +8359,140 @@ def main() -> None:
         h_rec_obj: dict[str, object] = copy.deepcopy(nul_html_rec)
         h_rec_obj["input_bytes"] = len(h_raw.encode("utf-8"))
         check_ok_bundle_semantics(h_lbl, h_rec_obj, h_doc_obj, def_lim)
+
+    # Integrated HTML finalized-DOM truncation & whole-tree max_object_depth precedence controls (§1.4, §5.2):
+    # 1) Foster-parented `<!DOCTYPE html><table><tr><td><p>A</p></td></tr><p>B</p></table>` admits `[B]` (finalized DOM order!)
+    #    under `truncate_partial` for BOTH `max_blocks=1` and `max_output_bytes=1`, and refuses under `output_overflow="refuse"`.
+    foster_trunc_src = "<!DOCTYPE html><table><tr><td><p>A</p></td></tr><p>B</p></table>"
+    for f_mb, f_mo, f_code in ((1, 52_428_800, "max_blocks"), (50_000, 1, "max_output_bytes")):
+        f_lvs, f_tr = extract_and_admit_html_v0(
+            foster_trunc_src, max_object_depth=64, max_blocks=f_mb, max_output_bytes=f_mo, overflow_policy="truncate_partial"
+        )
+        require(
+            f_lvs == [("html:paragraph", "B")] and f_tr is True,
+            f"foster-parented HTML truncate_partial ({f_code}) must emit [('html:paragraph', 'B')] in finalized DOM order, got {(f_lvs, f_tr)}",
+        )
+        f_doc_trunc: dict[str, object] = {
+            "capabilities": ["contract: docprims-extraction/v0"],
+            "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+            "text": "B",
+            "blocks": [
+                {
+                    "id": "b0",
+                    "kind": "html:paragraph",
+                    "text": "B",
+                    "doc_text_range": {"start_byte": 0, "end_byte": 1},
+                    "loc": {"kind": "html:locator", "index": 0},
+                }
+            ],
+        }
+        f_lim_trunc = copy.deepcopy(def_lim)
+        f_lim_trunc["output_overflow"] = "truncate_partial"
+        f_lim_trunc["budgets"]["max_blocks"] = f_mb  # type: ignore[index]
+        f_lim_trunc["budgets"]["max_output_bytes"] = f_mo  # type: ignore[index]
+        f_rec_trunc: dict[str, object] = copy.deepcopy(nul_html_rec)
+        f_rec_trunc["input_bytes"] = len(foster_trunc_src.encode("utf-8"))
+        f_rec_trunc["quality"] = copy.deepcopy(f_doc_trunc["quality"])
+        check_ok_bundle_semantics(f"html-foster-trunc-{f_code}-ok", f_rec_trunc, f_doc_trunc, f_lim_trunc)
+
+        assert_semantic_failure(
+            lambda mb=f_mb, mo=f_mo: extract_and_admit_html_v0(
+                foster_trunc_src, max_object_depth=64, max_blocks=mb, max_output_bytes=mo, overflow_policy="refuse"
+            ),
+            f"foster-parented HTML under refuse must fail {f_code}",
+            expected_substr=f"limit_exceeded: {f_code}",
+        )
+
+    # 2) Trailing HTML depth violation after an early leaf (including inside `<template>`) fails closed with
+    #    `limit_exceeded: max_object_depth` BEFORE Phase-5 `truncate_partial` leaf admission!
+    for trailing_deep_html in (
+        "<p>First</p><p>Second</p><div><div><div><span>Deep</span></div></div></div>",
+        "<p>First</p><p>Second</p><template><div><div><span>DeepInTemplate</span></div></div></template>",
+    ):
+        # Depth is 6 (`html`=1, `body`=2, `div`=3, `div`=4, `div`=5, `span`=6; or `body`=2, `template`=3, `div`=4, `div`=5, `span`=6)
+        assert_semantic_failure(
+            lambda s=trailing_deep_html: extract_and_admit_html_v0(
+                s, max_object_depth=5, max_blocks=1, max_output_bytes=5, overflow_policy="truncate_partial"
+            ),
+            "trailing HTML element exceeding max_object_depth=5 must refuse before truncate_partial admits early <p>First</p>",
+            expected_substr="limit_exceeded: max_object_depth",
+        )
+        ok_deep_lvs, ok_deep_tr = extract_and_admit_html_v0(
+            trailing_deep_html, max_object_depth=6, max_blocks=1, max_output_bytes=52_428_800, overflow_policy="truncate_partial"
+        )
+        require(
+            ok_deep_lvs == [("html:paragraph", "First")] and ok_deep_tr is True,
+            "HTML within max_object_depth=6 truncates cleanly to [('html:paragraph', 'First')]",
+        )
+
+    # HTML bundle with >= 1 candidate leaf cannot pass check_ok_bundle_semantics with max_object_depth=2
+    bad_html_depth2_lim = copy.deepcopy(def_lim)
+    bad_html_depth2_lim["budgets"]["max_object_depth"] = 2  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics("html-depth2-bad", nul_html_rec, nul_html_doc, bad_html_depth2_lim),
+        "HTML with emitted leaf cannot succeed at max_object_depth=2",
+        expected_substr="max_object_depth >= 3",
+    )
+
+    # XLSX strict ASCII integer/column accumulation & XML/DOCX/XLSX DOCTYPE/ENTITY rejection negative controls
+    xlsx_vis_tbl = prepare_shared_strings(["Visible"])
+    ok_4301_zeros, _, _ = decode_and_admit_xlsx_row_xml(
+        f'<row><c r="A1" t="s"><v>{"0" * 4301}</v></c></row>', shared_table=xlsx_vis_tbl
+    )
+    require(ok_4301_zeros == ["Visible"], "4,301 leading zeros representing valid shared-string index 0 must resolve cleanly")
+    for bad_s_idx in ("٠", "０", "0_0", "", "   ", "abc", "-1", "+0", "9" * 4301, "0" * 4301 + "1"):
+        assert_semantic_failure(
+            lambda v=bad_s_idx: decode_and_admit_xlsx_row_xml(
+                f'<row><c r="A1" t="s"><v>{v}</v></c></row>', shared_table=xlsx_vis_tbl
+            ),
+            f"XLSX shared-string index {bad_s_idx[:20]!r} must fail with malformed: invalid_xml",
+            expected_substr="malformed: invalid_xml",
+        )
+    assert_semantic_failure(
+        lambda: decode_and_admit_xlsx_row_xml('<row><c r="A1" t="s"/></row>', shared_table=xlsx_vis_tbl),
+        "XLSX t='s' cell missing <v> must fail with malformed: invalid_xml",
+        expected_substr="malformed: invalid_xml",
+    )
+    for bad_col_ref in ("XFE1", "A0", "A1\n", ("A" * 4301) + "1"):
+        assert_semantic_failure(
+            lambda cref=bad_col_ref: parse_col_1based(cref),
+            f"XLSX cell ref {bad_col_ref[:20]!r} must fail cleanly with malformed: invalid_xml",
+            expected_substr="malformed: invalid_xml",
+        )
+
+    # XML / DOCX / XLSX DOCTYPE & ENTITY prohibition vs comment/CDATA allowance controls
+    require(
+        decode_xlsx_row_xml('<!-- <!DOCTYPE row [<!ENTITY x "y">]> --><row><c t="inlineStr"><is><t>CommentOk</t></is></c></row>')
+        == ["CommentOk"],
+        "DOCTYPE/ENTITY text inside XML comment must be allowed",
+    )
+    require(
+        check_xml_depth_1based('<!-- <!DOCTYPE a [<!ENTITY x "y">]> --><a><b/></a>', 64) == 2,
+        "check_xml_depth_1based allows declaration-like text inside XML comment",
+    )
+    for bad_xml_decl in (
+        '<!DOCTYPE row><row><c><v>1</v></c></row>',
+        '<!DOCTYPE row [<!ENTITY x "Injected">]><row><c t="inlineStr"><is><t>&x;</t></is></c></row>',
+        '<!DOCTYPE row [<!ENTITY unused "foo">]><row><c><v>1</v></c></row>',
+        '<!DOCTYPE row SYSTEM "file:///etc/passwd"><row><c><v>1</v></c></row>',
+    ):
+        assert_semantic_failure(
+            lambda x=bad_xml_decl: decode_xlsx_row_xml(x),
+            f"XLSX helper must reject DOCTYPE/ENTITY declaration: {bad_xml_decl[:36]!r}",
+            expected_substr="malformed: invalid_xml",
+        )
+        assert_semantic_failure(
+            lambda x=bad_xml_decl: check_xml_depth_1based(x, 64),
+            f"check_xml_depth_1based must reject DOCTYPE/ENTITY declaration: {bad_xml_decl[:36]!r}",
+            expected_substr="malformed: invalid_xml",
+        )
+    assert_semantic_failure(
+        lambda: decode_docx_paragraphs_xml(
+            '<!DOCTYPE w:p [<!ENTITY x "Injected">]><w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:r><w:t>&x;</w:t></w:r></w:p>'
+        ),
+        "DOCX helper must reject internal DOCTYPE/ENTITY declaration before expansion",
+        expected_substr="malformed: invalid_xml",
+    )
 
     # Tree-capability refusal matrix controls (ADR-0007 v0.2.0: Phase-1 max_input_bytes precedence preserved on Go markdown/html!)
     go_md_not_impl_ok = copy.deepcopy(ex4_rec)
