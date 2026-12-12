@@ -6707,26 +6707,56 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
                         elif fmt_kind == "xlsx":
                             if code == "max_blocks":
                                 k_rows = budgets["max_blocks"] + 1
-                                max_rows_per_ws = max(0, (budgets["max_decoded_stream_bytes"] - 15) // 26)
+                                compressed_avail_x = max(0, input_bytes - 22)
+                                grace_x = budgets["decompression_ratio_grace_bytes"]
+                                ratio_x = budgets["max_decompression_ratio"]
+                                ratio_cap_x = compressed_avail_x * ratio_x
+                                eff_single_cap_x = min(
+                                    budgets["max_decoded_stream_bytes"],
+                                    max(grace_x, ratio_cap_x),
+                                )
                                 require(
-                                    max_rows_per_ws >= 1,
+                                    budgets["max_decoded_stream_bytes"] >= 41,
                                     f"{stem}: xlsx requires max_decoded_stream_bytes >= 41, got {budgets['max_decoded_stream_bytes']}",
                                 )
-                                min_ws_needed = (k_rows + max_rows_per_ws - 1) // max_rows_per_ws
+                                max_rows_single_x = max(0, (eff_single_cap_x - 15) // 26)
                                 require(
-                                    budgets["max_archive_entries"] >= 3 + min_ws_needed,
-                                    f"{stem}: xlsx max_blocks={budgets['max_blocks']} requires max_archive_entries >= {3 + min_ws_needed}, got {budgets['max_archive_entries']}",
+                                    max_rows_single_x >= 1,
+                                    f"{stem}: xlsx required stream bytes (41) exceed decompression-ratio/grace ceiling ({max(grace_x, ratio_cap_x)})",
                                 )
-                                x_max_ws_stream = 15 + 26 * ((k_rows + min_ws_needed - 1) // min_ws_needed)
-                                _check_ooxml_stream_and_ratio_bounds(
-                                    stem,
-                                    "xlsx",
-                                    stream_mins=[15, 15, 15, x_max_ws_stream],
-                                    min_total_decoded=45 + 15 * min_ws_needed + 26 * k_rows,
-                                    max_possible_streams=budgets["max_archive_entries"],
-                                    input_bytes=input_bytes,
-                                    budgets=budgets,
+                                s_min_x = (k_rows + max_rows_single_x - 1) // max_rows_single_x
+                                require(
+                                    budgets["max_archive_entries"] >= 3 + s_min_x,
+                                    f"{stem}: xlsx max_blocks={budgets['max_blocks']} requires max_archive_entries >= {3 + s_min_x}, got {budgets['max_archive_entries']}",
                                 )
+                                min_tot_at_smin = 45 + 15 * s_min_x + 26 * k_rows
+                                require(
+                                    budgets["max_total_decoded_bytes"] >= min_tot_at_smin,
+                                    f"{stem}: xlsx requires max_total_decoded_bytes >= {min_tot_at_smin}, got {budgets['max_total_decoded_bytes']}",
+                                )
+                                s_max_x = min(
+                                    k_rows,
+                                    budgets["max_archive_entries"] - 3,
+                                    (budgets["max_total_decoded_bytes"] - 45 - 26 * k_rows) // 15,
+                                )
+                                if eff_single_cap_x > grace_x:
+                                    if grace_x < 41:
+                                        mand_og_x = 45 if 15 > grace_x else 0
+                                        min_og_x = mand_og_x + 15 * s_min_x + 26 * k_rows
+                                    else:
+                                        rows_grace_x = (grace_x - 15) // 26
+                                        if max_rows_single_x <= rows_grace_x or k_rows <= s_max_x * rows_grace_x:
+                                            min_og_x = 0
+                                        else:
+                                            excess_x = k_rows - s_max_x * rows_grace_x
+                                            cap_above_x = max_rows_single_x - rows_grace_x
+                                            h_over_x = (excess_x + cap_above_x - 1) // cap_above_x
+                                            min_og_x = h_over_x * (15 + 26 * rows_grace_x) + 26 * excess_x
+                                    if min_og_x > 0:
+                                        require(
+                                            min_og_x <= ratio_cap_x,
+                                            f"{stem}: xlsx over-grace decoded streams ({min_og_x}) exceed archive compressed ratio capacity ({ratio_cap_x})",
+                                        )
                             else:
                                 x_streams = [15, 15, 15, 41]
                                 _check_ooxml_stream_and_ratio_bounds(
@@ -9929,6 +9959,116 @@ def main() -> None:
         "PPTX max_pages=0 truncate_partial still requires >= 3 mandatory archive entries",
         expected_substr="requires max_archive_entries >= 3",
     )
+
+    # Multi-worksheet XLSX max_blocks feasibility under joint stream, total, archive-entry, and decompression-grace budgets:
+    for x_lbl, x_in_b, x_ovr in (
+        (
+            "xlsx-split-2ws-51-50-grace2000-ok",
+            1380,
+            {
+                "max_blocks": 100,
+                "max_output_bytes": 199,
+                "max_archive_entries": 5,
+                "max_decoded_stream_bytes": 10_000,
+                "max_decompression_ratio": 1,
+                "decompression_ratio_grace_bytes": 2_000,
+            },
+        ),
+        (
+            "xlsx-split-3ws-1000each-grace40000-ok",
+            1825,
+            {
+                "max_blocks": 2999,
+                "max_output_bytes": 5997,
+                "max_archive_entries": 6,
+                "max_decoded_stream_bytes": 1_000_000,
+                "max_total_decoded_bytes": 100_000,
+                "max_decompression_ratio": 1,
+                "decompression_ratio_grace_bytes": 40_000,
+            },
+        ),
+        (
+            "xlsx-unbalanced-2ws-5-3-over-grace-ok",
+            167,
+            {
+                "max_blocks": 7,
+                "max_output_bytes": 13,
+                "max_archive_entries": 5,
+                "max_decoded_stream_bytes": 200,
+                "max_total_decoded_bytes": 1_000,
+                "max_decompression_ratio": 1,
+                "decompression_ratio_grace_bytes": 118,
+            },
+        ),
+    ):
+        x_mw_lim = copy.deepcopy(ref_base_lim)
+        for bk, bv in x_ovr.items():
+            x_mw_lim["budgets"][bk] = bv  # type: ignore[index]
+        x_mw_rec = copy.deepcopy(ex4_rec)
+        x_mw_rec["engine"] = {"name": "docprims", "tree": "rust", "version": "0.2.0"}
+        x_mw_rec["format"] = {"family": "ooxml", "kind": "xlsx"}
+        x_mw_rec["input_bytes"] = x_in_b
+        x_mw_rec["security_posture"] = {"state": "unencrypted"}
+        x_mw_rec["refusal"] = {"kind": "limit_exceeded", "code": "max_blocks", "budget": x_mw_lim["budgets"]["max_blocks"]}  # type: ignore[index]
+        check_refused_bundle_semantics(x_lbl, x_mw_rec, x_mw_lim)
+
+    for x_bad_lbl, x_bad_in_b, x_bad_ovr, x_bad_msg in (
+        (
+            "xlsx-1ws-2641b-exceeds-grace2000-entries4",
+            1380,
+            {
+                "max_blocks": 100,
+                "max_output_bytes": 199,
+                "max_archive_entries": 4,
+                "max_decoded_stream_bytes": 10_000,
+                "max_decompression_ratio": 1,
+                "decompression_ratio_grace_bytes": 2_000,
+            },
+            "requires max_archive_entries >= 5",
+        ),
+        (
+            "xlsx-2ws-3075rows-exceeds-grace40000-entries5",
+            1825,
+            {
+                "max_blocks": 3074,
+                "max_output_bytes": 6147,
+                "max_archive_entries": 5,
+                "max_decoded_stream_bytes": 1_000_000,
+                "max_total_decoded_bytes": 100_000,
+                "max_decompression_ratio": 1,
+                "decompression_ratio_grace_bytes": 40_000,
+            },
+            "requires max_archive_entries >= 6",
+        ),
+        (
+            "xlsx-unbalanced-2ws-over-grace-ratio-shortfall",
+            166,
+            {
+                "max_blocks": 7,
+                "max_output_bytes": 13,
+                "max_archive_entries": 5,
+                "max_decoded_stream_bytes": 200,
+                "max_total_decoded_bytes": 1_000,
+                "max_decompression_ratio": 1,
+                "decompression_ratio_grace_bytes": 118,
+            },
+            "over-grace decoded streams (238) exceed archive compressed ratio capacity (144)",
+        ),
+    ):
+        x_bad_lim = copy.deepcopy(ref_base_lim)
+        for bk, bv in x_bad_ovr.items():
+            x_bad_lim["budgets"][bk] = bv  # type: ignore[index]
+        x_bad_rec = copy.deepcopy(ex4_rec)
+        x_bad_rec["engine"] = {"name": "docprims", "tree": "rust", "version": "0.2.0"}
+        x_bad_rec["format"] = {"family": "ooxml", "kind": "xlsx"}
+        x_bad_rec["input_bytes"] = x_bad_in_b
+        x_bad_rec["security_posture"] = {"state": "unencrypted"}
+        x_bad_rec["refusal"] = {"kind": "limit_exceeded", "code": "max_blocks", "budget": x_bad_lim["budgets"]["max_blocks"]}  # type: ignore[index]
+        assert_semantic_failure(
+            lambda rc=x_bad_rec, lm=x_bad_lim, lb=x_bad_lbl: check_refused_bundle_semantics(lb, rc, lm),
+            f"infeasible multi-worksheet XLSX max_blocks ({x_bad_lbl}) rejected",
+            expected_substr=x_bad_msg,
+        )
 
     # 6) HTML & Markdown block-syntax minimum input_bytes and truncation feasibility controls:
     for h_kind, min_b in (
