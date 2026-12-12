@@ -975,6 +975,19 @@ class DomNode:
     closed_sub_height: int = 0
 
 
+@dataclass
+class _FmtEntry:
+    is_marker: bool
+    scope_id: int
+    el: DomNode | None = None
+    tag: TagTok | None = None
+    prev: _FmtEntry | None = None
+    next: _FmtEntry | None = None
+    tag_prev: _FmtEntry | None = None
+    tag_next: _FmtEntry | None = None
+    alive: bool = True
+
+
 def parse_tag_tail(src: str, pos: int, is_end: bool, initial_name: str) -> tuple[TagTok | None, int]:
     """Parse remaining tag name (if pos is still in name) or attributes starting at pos.
     Returns (None, len(src)) if EOF is reached inside the tag before '>'."""
@@ -1641,14 +1654,14 @@ class Html5DocumentParser:
         self.orig_mode: str | None = None
         self.template_modes: list[str] = []
         self.open_elems: _IndexedOpenStack = _IndexedOpenStack(on_pop_cb=self._on_open_elem_closed)
-        self.active_fmt: list[tuple[DomNode, TagTok] | None] = []  # None == Marker
-        self._fmt_marker_positions: list[int] = []
-        self._fmt_pos_by_nid: dict[int, int] = {}
-        self._fmt_key_buckets: list[dict[tuple[str, tuple[tuple[str, str], ...]], list[int]]] = [{}]
-        self._fmt_tag_nids: list[dict[str, list[int]]] = [{}]
+        self._fmt_head: _FmtEntry | None = None
+        self._fmt_tail: _FmtEntry | None = None
+        self._fmt_scope_id: int = 0
+        self._fmt_by_nid: dict[int, _FmtEntry] = {}
+        self._fmt_key_buckets: list[dict[tuple[str, tuple[tuple[str, str], ...]], list[_FmtEntry]]] = [{}]
+        self._fmt_tag_tails: list[dict[str, _FmtEntry]] = [{}]
         self._fmt_all_live_nids: set[int] = set()
         self._open_fmt_heap: list[tuple[int, int]] = []
-        self._fmt_tombstones: set[int] = set()
         self.head_elem: DomNode | None = None
         self.form_elem: DomNode | None = None
         self._frameset_ok = True
@@ -1926,191 +1939,169 @@ class Html5DocumentParser:
             self._gen_implied(except_html="p")
             self._pop_until_html({"p"})
 
-    def _last_fmt_marker_pos(self) -> int:
-        return self._fmt_marker_positions[-1] if self._fmt_marker_positions else -1
+    def _fmt_append_raw_entry(self, ent: _FmtEntry) -> None:
+        ent.prev = self._fmt_tail
+        ent.next = None
+        if self._fmt_tail is not None:
+            self._fmt_tail.next = ent
+        else:
+            self._fmt_head = ent
+        self._fmt_tail = ent
 
-    def _resync_fmt_positions_from(self, start_idx: int) -> None:
-        for idx in range(start_idx, len(self.active_fmt)):
-            ent = self.active_fmt[idx]
-            if ent is not None and ent[0].nid not in self._fmt_tombstones:
-                self._fmt_pos_by_nid[ent[0].nid] = idx
+    def _fmt_insert_after_raw(self, anchor: _FmtEntry, ent: _FmtEntry) -> None:
+        nxt = anchor.next
+        ent.prev = anchor
+        ent.next = nxt
+        anchor.next = ent
+        if nxt is not None:
+            nxt.prev = ent
+        else:
+            self._fmt_tail = ent
+
+    def _fmt_unlink_raw(self, ent: _FmtEntry) -> None:
+        prv, nxt = ent.prev, ent.next
+        if prv is not None:
+            prv.next = nxt
+        else:
+            self._fmt_head = nxt
+        if nxt is not None:
+            nxt.prev = prv
+        else:
+            self._fmt_tail = prv
+        ent.prev = ent.next = None
+
+    def _fmt_tag_append(self, tname: str, ent: _FmtEntry) -> None:
+        ttails = self._fmt_tag_tails[-1]
+        old_tail = ttails.get(tname)
+        ent.tag_prev = old_tail
+        ent.tag_next = None
+        if old_tail is not None:
+            old_tail.tag_next = ent
+        ttails[tname] = ent
+
+    def _fmt_tag_unlink(self, tname: str, ent: _FmtEntry) -> None:
+        ttails = self._fmt_tag_tails[-1]
+        tp, tn = ent.tag_prev, ent.tag_next
+        if tp is not None:
+            tp.tag_next = tn
+        if tn is not None:
+            tn.tag_prev = tp
+        elif ttails.get(tname) is ent:
+            if tp is not None:
+                ttails[tname] = tp
+            else:
+                del ttails[tname]
+        ent.tag_prev = ent.tag_next = None
 
     def _push_fmt_marker(self) -> None:
-        self._compact_fmt_if_needed(force=True)
-        self._fmt_marker_positions.append(len(self.active_fmt))
-        self.active_fmt.append(None)
+        self._fmt_scope_id += 1
+        self._fmt_append_raw_entry(_FmtEntry(is_marker=True, scope_id=self._fmt_scope_id))
         self._fmt_key_buckets.append({})
-        self._fmt_tag_nids.append({})
-
-    def _compact_fmt_if_needed(self, force: bool = False) -> None:
-        if not self._fmt_tombstones:
-            return
-        if not force and len(self._fmt_tombstones) * 2 < len(self.active_fmt):
-            return
-        new_fmt: list[tuple[DomNode, TagTok] | None] = []
-        self._fmt_marker_positions.clear()
-        self._fmt_pos_by_nid.clear()
-        for ent in self.active_fmt:
-            if ent is None:
-                self._fmt_marker_positions.append(len(new_fmt))
-                new_fmt.append(None)
-            elif ent[0].nid not in self._fmt_tombstones:
-                self._fmt_pos_by_nid[ent[0].nid] = len(new_fmt)
-                new_fmt.append(ent)
-        self.active_fmt = new_fmt
-        self._fmt_tombstones.clear()
+        self._fmt_tag_tails.append({})
 
     def _clear_fmt_to_marker(self) -> None:
-        while self.active_fmt:
-            entry = self.active_fmt.pop()
-            if entry is None:
-                if self._fmt_marker_positions:
-                    self._fmt_marker_positions.pop()
+        while self._fmt_tail is not None:
+            cur = self._fmt_tail
+            self._fmt_unlink_raw(cur)
+            cur.alive = False
+            if cur.is_marker:
+                self._fmt_scope_id = max(0, self._fmt_scope_id - 1)
                 break
-            self._fmt_tombstones.discard(entry[0].nid)
-            self._fmt_all_live_nids.discard(entry[0].nid)
-            self._fmt_pos_by_nid.pop(entry[0].nid, None)
+            if cur.el is not None:
+                self._fmt_all_live_nids.discard(cur.el.nid)
+                self._fmt_by_nid.pop(cur.el.nid, None)
         if len(self._fmt_key_buckets) > 1:
             self._fmt_key_buckets.pop()
-            self._fmt_tag_nids.pop()
+            self._fmt_tag_tails.pop()
         else:
             self._fmt_key_buckets[0].clear()
-            self._fmt_tag_nids[0].clear()
+            self._fmt_tag_tails[0].clear()
+            self._fmt_scope_id = 0
 
     def _push_fmt(self, el: DomNode, tag: TagTok) -> None:
-        # O(1) Noah's Ark clause: at most 3 equivalent active formatting elements since last marker
+        # Worst-case O(1) Noah's Ark clause via doubly-linked global + per-tag lists
         fkey = (tag.name, tuple(sorted(tag.attrs)))
         bucket = self._fmt_key_buckets[-1].setdefault(fkey, [])
-        tnids = self._fmt_tag_nids[-1].setdefault(tag.name, [])
         if len(bucket) >= 3:
-            evicted_nid = bucket.pop(0)
-            self._fmt_tombstones.add(evicted_nid)
-            self._fmt_all_live_nids.discard(evicted_nid)
-            self._fmt_pos_by_nid.pop(evicted_nid, None)
-            if evicted_nid in tnids:
-                tnids.remove(evicted_nid)
-            self._compact_fmt_if_needed()
-        bucket.append(el.nid)
-        tnids.append(el.nid)
+            evicted = bucket.pop(0)
+            evicted.alive = False
+            assert evicted.el is not None
+            self._fmt_all_live_nids.discard(evicted.el.nid)
+            self._fmt_by_nid.pop(evicted.el.nid, None)
+            self._fmt_unlink_raw(evicted)
+            self._fmt_tag_unlink(tag.name, evicted)
+        ent = _FmtEntry(is_marker=False, scope_id=self._fmt_scope_id, el=el, tag=tag)
+        self._fmt_append_raw_entry(ent)
+        self._fmt_tag_append(tag.name, ent)
+        bucket.append(ent)
         self._fmt_all_live_nids.add(el.nid)
+        self._fmt_by_nid[el.nid] = ent
         heapq.heappush(self._open_fmt_heap, (self.open_elems.id_to_pos.get(el.nid, 0), el.nid))
-        self._fmt_pos_by_nid[el.nid] = len(self.active_fmt)
-        self.active_fmt.append((el, tag))
 
-    def _fmt_remove_top_at(self, idx: int) -> None:
-        ent = self.active_fmt.pop(idx)
-        assert ent is not None
-        el, tag = ent
-        self._fmt_all_live_nids.discard(el.nid)
-        self._fmt_tombstones.discard(el.nid)
-        self._fmt_pos_by_nid.pop(el.nid, None)
-        fkey = (tag.name, tuple(sorted(tag.attrs)))
-        b = self._fmt_key_buckets[-1].get(fkey)
-        if b and el.nid in b:
-            b.remove(el.nid)
-        tnids = self._fmt_tag_nids[-1].get(tag.name)
-        if tnids and el.nid in tnids:
-            tnids.remove(el.nid)
-        self._resync_fmt_positions_from(idx)
+    def _fmt_remove_top_entry(self, ent: _FmtEntry) -> None:
+        if not ent.alive or ent.is_marker:
+            return
+        ent.alive = False
+        assert ent.el is not None and ent.tag is not None
+        self._fmt_all_live_nids.discard(ent.el.nid)
+        self._fmt_by_nid.pop(ent.el.nid, None)
+        self._fmt_unlink_raw(ent)
+        if ent.scope_id == self._fmt_scope_id:
+            self._fmt_tag_unlink(ent.tag.name, ent)
+            fkey = (ent.tag.name, tuple(sorted(ent.tag.attrs)))
+            b = self._fmt_key_buckets[-1].get(fkey)
+            if b and ent in b:
+                b.remove(ent)
+                if not b:
+                    del self._fmt_key_buckets[-1][fkey]
 
-    def _fmt_replace_nid_in_top_bucket(
-        self,
-        old_nid: int,
-        new_nid: int,
-        new_pos: int,
-        tag: TagTok,
-        moved_later: bool = False,
-    ) -> None:
+    def _fmt_replace_entry_el(self, ent: _FmtEntry, new_el: DomNode) -> None:
+        assert ent.el is not None
+        old_nid = ent.el.nid
         self._fmt_all_live_nids.discard(old_nid)
-        self._fmt_all_live_nids.add(new_nid)
-        heapq.heappush(self._open_fmt_heap, (self.open_elems.id_to_pos.get(new_nid, 0), new_nid))
-        self._fmt_pos_by_nid.pop(old_nid, None)
-        self._fmt_pos_by_nid[new_nid] = new_pos
-        tnids = self._fmt_tag_nids[-1].get(tag.name)
-        if tnids:
-            for k in range(len(tnids) - 1, -1, -1):
-                if tnids[k] == old_nid:
-                    if moved_later:
-                        del tnids[k]
-                        # Insert sorted by current _fmt_pos_by_nid
-                        ins_k = len(tnids)
-                        while ins_k > 0 and self._fmt_pos_by_nid.get(tnids[ins_k - 1], -1) > new_pos:
-                            ins_k -= 1
-                        tnids.insert(ins_k, new_nid)
-                    else:
-                        tnids[k] = new_nid
-                    break
-        fkey = (tag.name, tuple(sorted(tag.attrs)))
-        b = self._fmt_key_buckets[-1].get(fkey)
-        if b:
-            for k, nid in enumerate(b):
-                if nid == old_nid:
-                    b[k] = new_nid
-                    break
-            if moved_later and len(b) > 1:
-                b.sort(key=lambda nid: self._fmt_pos_by_nid.get(nid, -1))
+        self._fmt_by_nid.pop(old_nid, None)
+        ent.el = new_el
+        self._fmt_all_live_nids.add(new_el.nid)
+        self._fmt_by_nid[new_el.nid] = ent
+        heapq.heappush(self._open_fmt_heap, (self.open_elems.id_to_pos.get(new_el.nid, 0), new_el.nid))
 
-    def _find_top_fmt_by_node(self, target_nid: int) -> int:
-        pos = self._fmt_pos_by_nid.get(target_nid, -1)
-        return pos if pos > self._last_fmt_marker_pos() else -1
+    def _find_top_fmt_entry(self, target_nid: int) -> _FmtEntry | None:
+        ent = self._fmt_by_nid.get(target_nid)
+        if ent is not None and ent.alive and not ent.is_marker and ent.scope_id == self._fmt_scope_id:
+            return ent
+        return None
 
     def _reconstruct_fmt(self) -> None:
         if self._body_doomed_if_kept and self._frameset_ok:
             return
-        if self._fmt_tombstones:
-            # Fast strip of trailing tombstones so `active_fmt[-1]` is live
-            while self.active_fmt and self.active_fmt[-1] is not None and self.active_fmt[-1][0].nid in self._fmt_tombstones:
-                dead = self.active_fmt.pop()
-                assert dead is not None
-                self._fmt_tombstones.discard(dead[0].nid)
-        if not self.active_fmt:
+        last = self._fmt_tail
+        if last is None or last.is_marker or (last.el is not None and last.el in self.open_elems):
             return
-        last = self.active_fmt[-1]
-        if last is None or last[0] in self.open_elems:
-            return
-        self._compact_fmt_if_needed(force=True)
-        if not self.active_fmt:
-            return
-        last = self.active_fmt[-1]
-        if last is None or last[0] in self.open_elems:
-            return
-        idx = len(self.active_fmt) - 1
-        while idx > 0:
-            idx -= 1
-            prev = self.active_fmt[idx]
-            if prev is None or prev[0] in self.open_elems:
-                idx += 1
-                break
-        while idx < len(self.active_fmt):
-            ent = self.active_fmt[idx]
-            assert ent is not None
-            old_el, tag = ent
-            new_el = self._insert_html_el(tag, push=True)
-            self.active_fmt[idx] = (new_el, tag)
-            self._fmt_replace_nid_in_top_bucket(old_el.nid, new_el.nid, idx, tag)
-            idx += 1
+        cur = last
+        while cur.prev is not None and not cur.prev.is_marker and (cur.prev.el is None or cur.prev.el not in self.open_elems):
+            cur = cur.prev
+        while cur is not None:
+            assert cur.tag is not None
+            new_el = self._insert_html_el(cur.tag, push=True)
+            self._fmt_replace_entry_el(cur, new_el)
+            cur = cur.next
 
     def _adoption_agency(self, subject: str) -> None:
         if self._cur_is_html(subject) and self._cur().nid not in self._fmt_all_live_nids:
             self.open_elems.pop()
             return
-        tnids = self._fmt_tag_nids[-1].get(subject)
-        if not tnids:
+        if subject not in self._fmt_tag_tails[-1]:
             self._any_other_end_in_body(subject)
             return
-        self._compact_fmt_if_needed(force=True)
         for _ in range(8):
-            tnids = self._fmt_tag_nids[-1].get(subject)
-            if not tnids:
+            fmt_ent = self._fmt_tag_tails[-1].get(subject)
+            if fmt_ent is None or not fmt_ent.alive or fmt_ent.scope_id != self._fmt_scope_id:
                 self._any_other_end_in_body(subject)
                 return
-            fmt_idx = self._find_top_fmt_by_node(tnids[-1])
-            if fmt_idx == -1:
-                self._any_other_end_in_body(subject)
-                return
-            fmt_el, fmt_tag = self.active_fmt[fmt_idx]  # type: ignore[misc]
+            assert fmt_ent.el is not None and fmt_ent.tag is not None
+            fmt_el, fmt_tag = fmt_ent.el, fmt_ent.tag
             if fmt_el not in self.open_elems:
-                self._fmt_remove_top_at(fmt_idx)
+                self._fmt_remove_top_entry(fmt_ent)
                 return
             stack_idx = self.open_elems.id_to_pos[fmt_el.nid]
             if not self._in_scope_node(fmt_el):
@@ -2120,11 +2111,11 @@ class Html5DocumentParser:
             fb_idx = sp_list[sp_hi] if sp_hi < len(sp_list) else -1
             if fb_idx == -1:
                 del self.open_elems[stack_idx:]
-                self._fmt_remove_top_at(fmt_idx)
+                self._fmt_remove_top_entry(fmt_ent)
                 return
             furthest_block = self.open_elems[fb_idx]
             common_ancestor = self.open_elems[stack_idx - 1]
-            bookmark_after: DomNode | None = None  # None means replace fmt_el
+            bookmark_ent: _FmtEntry | None = None  # None means replace fmt_ent in place
 
             node_idx = fb_idx
             last_node = furthest_block
@@ -2136,20 +2127,20 @@ class Html5DocumentParser:
                 node = self.open_elems[node_idx]
                 if node is fmt_el:
                     break
-                af_pos = self._find_top_fmt_by_node(node.nid)
-                if inner > 3 and af_pos != -1:
-                    self._fmt_remove_top_at(af_pos)
-                    af_pos = -1
-                if af_pos == -1:
+                af_ent = self._find_top_fmt_entry(node.nid)
+                if inner > 3 and af_ent is not None:
+                    self._fmt_remove_top_entry(af_ent)
+                    af_ent = None
+                if af_ent is None:
                     continue
-                old_n_el, n_tag = self.active_fmt[af_pos]  # type: ignore[misc]
+                assert af_ent.tag is not None
+                n_tag = af_ent.tag
                 new_el = self._make_node("el", name=n_tag.name, ns="html", attrs=n_tag.attrs)
-                self.active_fmt[af_pos] = (new_el, n_tag)
-                self._fmt_replace_nid_in_top_bucket(old_n_el.nid, new_el.nid, af_pos, n_tag)
+                self._fmt_replace_entry_el(af_ent, new_el)
                 kept_reconstructed_rev.append(new_el)
                 node = new_el
                 if last_node is furthest_block:
-                    bookmark_after = node
+                    bookmark_ent = af_ent
                 self._append_child(node, last_node)
                 last_node = node
 
@@ -2171,19 +2162,12 @@ class Html5DocumentParser:
                 furthest_block.closed_sub_height = 1
             self._append_child(furthest_block, new_fmt_el)
 
-            if bookmark_after is None:
-                rep_idx = self._find_top_fmt_by_node(fmt_el.nid)
-                self.active_fmt[rep_idx] = (new_fmt_el, fmt_tag)
-                self._fmt_replace_nid_in_top_bucket(fmt_el.nid, new_fmt_el.nid, rep_idx, fmt_tag, moved_later=False)
+            if bookmark_ent is None:
+                self._fmt_replace_entry_el(fmt_ent, new_fmt_el)
             else:
-                ins_idx = self._find_top_fmt_by_node(bookmark_after.nid) + 1
-                self.active_fmt.insert(ins_idx, (new_fmt_el, fmt_tag))
-                self._resync_fmt_positions_from(ins_idx)
-                old_idx = self._find_top_fmt_by_node(fmt_el.nid)
-                del self.active_fmt[old_idx]
-                self._resync_fmt_positions_from(min(ins_idx, old_idx))
-                new_pos = self._fmt_pos_by_nid[new_fmt_el.nid]
-                self._fmt_replace_nid_in_top_bucket(fmt_el.nid, new_fmt_el.nid, new_pos, fmt_tag, moved_later=True)
+                self._fmt_unlink_raw(fmt_ent)
+                self._fmt_insert_after_raw(bookmark_ent, fmt_ent)
+                self._fmt_replace_entry_el(fmt_ent, new_fmt_el)
 
             kept_reconstructed_rev.reverse()
             self.open_elems[stack_idx : fb_idx + 1] = [*kept_reconstructed_rev, furthest_block, new_fmt_el]
@@ -2687,20 +2671,15 @@ class Html5DocumentParser:
                     self.frameset_ok = False
                     return
                 if nm == "a":
-                    a_nids = self._fmt_tag_nids[-1].get("a")
-                    if a_nids:
-                        self._compact_fmt_if_needed(force=True)
-                        a_idx = self._find_top_fmt_by_node(a_nids[-1])
-                        if a_idx != -1:
-                            a_ent = self.active_fmt[a_idx]
-                            assert a_ent is not None
-                            a_el = a_ent[0]
-                            self._adoption_agency("a")
-                            rem_idx = self._find_top_fmt_by_node(a_el.nid)
-                            if rem_idx != -1:
-                                self._fmt_remove_top_at(rem_idx)
-                            if a_el in self.open_elems:
-                                self.open_elems.remove(a_el)
+                    a_ent = self._fmt_tag_tails[-1].get("a")
+                    if a_ent is not None and a_ent.el is not None:
+                        a_el = a_ent.el
+                        self._adoption_agency("a")
+                        rem_ent = self._find_top_fmt_entry(a_el.nid)
+                        if rem_ent is not None:
+                            self._fmt_remove_top_entry(rem_ent)
+                        if a_el in self.open_elems:
+                            self.open_elems.remove(a_el)
                     self._reconstruct_fmt()
                     el = self._insert_html_el(t, push=True)
                     self._push_fmt(el, t)
@@ -6038,9 +6017,11 @@ def check_ok_bundle_semantics(
             # PPTX OOXML structural lower bounds (UTF-8/UTF-16 safe, counting <p:pic> markup and rejected candidate paragraph)
             require(input_bytes >= 22, f"{stem}: valid PPTX ZIP requires input_bytes >= 22, got {input_bytes}")
             distinct_slides = {str(b["loc"]["part"]) for b in doc["blocks"]}  # type: ignore[union-attr, index]
-            min_entries = 3 + max(len(distinct_slides), 1 if expected_total >= 1 else 0)
+            # Slide entries are only resolved/opened when their walk begins (§5.2 bullet 1, §5.6);
+            # a 0-page stop at max_pages=0 only reads [Content_Types].xml, presentation.xml, and presentation.xml.rels.
+            min_entries = 3 + max(len(distinct_slides), 1 if len(pages) >= 1 else 0)
             has_any_pic = any(p["image_count"] > 0 for p in pages)
-            min_depth = 5 if total_cand_leaves >= 1 else (4 if has_any_pic else 2)
+            min_depth = 5 if total_cand_leaves >= 1 else (4 if has_any_pic else (3 if expected_total >= 1 else 2))
 
             leaves_by_slide: dict[int, list[dict[str, object]]] = {idx: [] for idx in range(1, len(pages) + 1)}
             for lf in leaves:
@@ -6639,10 +6620,23 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
                             f"{stem}: pdf {code!r} refusal requires max_content_operators >= 2, got {budgets['max_content_operators']}",
                         )
                         if code == "max_blocks":
-                            min_g = max(0, budgets["max_blocks"] - budgets["max_pages"], budgets["max_blocks"] // 2) + 1
+                            eff_pdf_pages = min(
+                                budgets["max_pages"],
+                                budgets["max_objects"] - 2,
+                                budgets["max_content_operators"] // 2,
+                                budgets["max_positioned_glyphs"],
+                            )
+                            b_cap_pdf = budgets["max_blocks"]
+                            min_adm_pdf = max(0, b_cap_pdf - eff_pdf_pages, b_cap_pdf // 2)
+                            min_req_out_pdf = 0 if min_adm_pdf == 0 else (2 * min_adm_pdf - 1)
+                            require(
+                                budgets["max_output_bytes"] >= min_req_out_pdf,
+                                f"{stem}: pdf max_blocks={b_cap_pdf} refusal with <= {eff_pdf_pages} feasible text pages requires max_output_bytes >= {min_req_out_pdf}, got {budgets['max_output_bytes']}",
+                            )
+                            min_g = min_adm_pdf + 1
                             require(
                                 budgets["max_positioned_glyphs"] >= min_g,
-                                f"{stem}: pdf max_blocks={budgets['max_blocks']} refusal requires max_positioned_glyphs >= {min_g}, got {budgets['max_positioned_glyphs']}",
+                                f"{stem}: pdf max_blocks={b_cap_pdf} refusal with <= {eff_pdf_pages} feasible text pages requires max_positioned_glyphs >= {min_g}, got {budgets['max_positioned_glyphs']}",
                             )
                         else:
                             require(
@@ -6664,7 +6658,13 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
                     elif fmt_kind == "xlsx":
                         min_req_entries = 4 if code in ("max_blocks", "max_output_bytes") else 3
                     else:
-                        min_req_entries = 4 if code in ("max_pages", "max_blocks", "max_output_bytes") else 3
+                        if code in ("max_blocks", "max_output_bytes"):
+                            min_req_entries = 4
+                        elif code == "max_pages":
+                            # Slide 1 is only resolved/opened when budgets['max_pages'] >= 1 (§5.2, §5.6)
+                            min_req_entries = 3 if budgets["max_pages"] == 0 else 4
+                        else:
+                            min_req_entries = 3
                     require(
                         budgets["max_archive_entries"] >= min_req_entries,
                         f"{stem}: {fmt_kind} refusal {code!r} requires max_archive_entries >= {min_req_entries}, got {budgets['max_archive_entries']}",
@@ -6674,12 +6674,14 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
                             budgets["max_object_depth"] >= 3,
                             f"{stem}: pptx max_pages refusal requires max_object_depth >= 3, got {budgets['max_object_depth']}",
                         )
+                        walked_slides_mp = budgets["max_pages"]
+                        mp_streams = [15, 15, 15] + ([15] if walked_slides_mp >= 1 else [])
                         _check_ooxml_stream_and_ratio_bounds(
                             stem,
                             "pptx",
-                            stream_mins=[15, 15, 15],
-                            min_total_decoded=45,
-                            max_possible_streams=3,
+                            stream_mins=mp_streams,
+                            min_total_decoded=45 + 15 * walked_slides_mp,
+                            max_possible_streams=3 + walked_slides_mp,
                             input_bytes=input_bytes,
                             budgets=budgets,
                         )
@@ -6703,27 +6705,91 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
                                 budgets=budgets,
                             )
                         elif fmt_kind == "xlsx":
-                            x_streams = [15, 15, 15, 41]
-                            _check_ooxml_stream_and_ratio_bounds(
-                                stem,
-                                "xlsx",
-                                stream_mins=x_streams,
-                                min_total_decoded=sum(x_streams),
-                                max_possible_streams=5,
-                                input_bytes=input_bytes,
-                                budgets=budgets,
-                            )
+                            if code == "max_blocks":
+                                k_rows = budgets["max_blocks"] + 1
+                                max_rows_per_ws = max(0, (budgets["max_decoded_stream_bytes"] - 15) // 26)
+                                require(
+                                    max_rows_per_ws >= 1,
+                                    f"{stem}: xlsx requires max_decoded_stream_bytes >= 41, got {budgets['max_decoded_stream_bytes']}",
+                                )
+                                min_ws_needed = (k_rows + max_rows_per_ws - 1) // max_rows_per_ws
+                                require(
+                                    budgets["max_archive_entries"] >= 3 + min_ws_needed,
+                                    f"{stem}: xlsx max_blocks={budgets['max_blocks']} requires max_archive_entries >= {3 + min_ws_needed}, got {budgets['max_archive_entries']}",
+                                )
+                                x_max_ws_stream = 15 + 26 * ((k_rows + min_ws_needed - 1) // min_ws_needed)
+                                _check_ooxml_stream_and_ratio_bounds(
+                                    stem,
+                                    "xlsx",
+                                    stream_mins=[15, 15, 15, x_max_ws_stream],
+                                    min_total_decoded=45 + 15 * min_ws_needed + 26 * k_rows,
+                                    max_possible_streams=budgets["max_archive_entries"],
+                                    input_bytes=input_bytes,
+                                    budgets=budgets,
+                                )
+                            else:
+                                x_streams = [15, 15, 15, 41]
+                                _check_ooxml_stream_and_ratio_bounds(
+                                    stem,
+                                    "xlsx",
+                                    stream_mins=x_streams,
+                                    min_total_decoded=sum(x_streams),
+                                    max_possible_streams=budgets["max_archive_entries"],
+                                    input_bytes=input_bytes,
+                                    budgets=budgets,
+                                )
                         else:
-                            p_streams = [15, 15, 15, 30]
-                            _check_ooxml_stream_and_ratio_bounds(
-                                stem,
-                                "pptx",
-                                stream_mins=p_streams,
-                                min_total_decoded=sum(p_streams),
-                                max_possible_streams=4,
-                                input_bytes=input_bytes,
-                                budgets=budgets,
-                            )
+                            if code == "max_blocks":
+                                b_cap_p = budgets["max_blocks"]
+                                eff_pptx_slides = min(
+                                    budgets["max_pages"],
+                                    max(0, (budgets["max_total_decoded_bytes"] - 45) // 30),
+                                )
+                                require(
+                                    eff_pptx_slides >= 1,
+                                    f"{stem}: pptx requires max_total_decoded_bytes >= 75, got {budgets['max_total_decoded_bytes']}",
+                                )
+                                max_leaves_per_sl = max(0, (budgets["max_decoded_stream_bytes"] - 15) // 15)
+                                require(
+                                    max_leaves_per_sl >= 1,
+                                    f"{stem}: pptx requires max_decoded_stream_bytes >= 30, got {budgets['max_decoded_stream_bytes']}",
+                                )
+                                max_adm_by_out = (budgets["max_output_bytes"] + 1) // 2
+                                c_lo1 = max(1, b_cap_p - max_adm_by_out)
+                                c_lo2 = (b_cap_p + 1 + max_leaves_per_sl - 1) // (1 + max_leaves_per_sl)
+                                # Note: on the rejecting slide C, the rejected leaf pushes blocks to >= b_cap_p + 1,
+                                # and across C slides at most C * max_leaves_per_sl leaves + C containers exist:
+                                c_lo2 = (b_cap_p + 1 + max_leaves_per_sl) // (1 + max_leaves_per_sl)
+                                c_lo = max(c_lo1, c_lo2)
+                                c_hi = min(eff_pptx_slides, max_adm_by_out + 1)
+                                require(
+                                    c_lo <= c_hi,
+                                    f"{stem}: pptx max_blocks={b_cap_p} refusal infeasible under joint page/stream/total/output budgets",
+                                )
+                                c_best = min(c_hi, max(c_lo, (b_cap_p + 1) // 2))
+                                min_adm_p = max(0, b_cap_p - c_best, c_best - 1)
+                                min_cand_p = min_adm_p + 1
+                                p_max_sl_stream = 15 + 15 * ((min_cand_p + c_best - 1) // c_best)
+                                _check_ooxml_stream_and_ratio_bounds(
+                                    stem,
+                                    "pptx",
+                                    stream_mins=[15, 15, 15, p_max_sl_stream],
+                                    min_total_decoded=45 + 15 * c_best + 15 * min_cand_p,
+                                    max_possible_streams=3 + c_best,
+                                    input_bytes=input_bytes,
+                                    budgets=budgets,
+                                )
+                            else:
+                                p_streams = [15, 15, 15, 30]
+                                _check_ooxml_stream_and_ratio_bounds(
+                                    stem,
+                                    "pptx",
+                                    stream_mins=p_streams,
+                                    min_total_decoded=sum(p_streams),
+                                    max_possible_streams=4,
+                                    input_bytes=input_bytes,
+                                    budgets=budgets,
+                                )
         elif fmt_family == "text":
             if fmt_kind == "xml":
                 if code == "max_object_depth":
@@ -9584,6 +9650,23 @@ def main() -> None:
         extract_and_admit_html_v0("<b>" + ("<span>" * 60) + "<div><p>X</b>", max_object_depth=64) == ([("html:paragraph", "X")], False),
         "adoption agency lifting <div>+<p> from 60 <span>s succeeds at finalized depth 63",
     )
+    # Per-tag Noah's Ark eviction and distinct-tag closing O(1) doubly-linked list controls (with <frameset> finalized depth 2):
+    require(
+        extract_and_admit_html_v0(
+            "".join(f"<b x={i}>" for i in range(4000)) + ("<b>" * 4000) + "<frameset></frameset>",
+            max_object_depth=64,
+        )
+        == ([], False),
+        "4,000 distinct <b x=i> followed by 4,000 Noah's Ark <b> evictions + <frameset> runs in O(N) time",
+    )
+    require(
+        extract_and_admit_html_v0(
+            "".join(f"<b x={i}>" for i in range(4000)) + ("</b>" * 4000) + "<frameset></frameset>",
+            max_object_depth=64,
+        )
+        == ([], False),
+        "4,000 distinct <b x=i> followed by 4,000 </b> closes + <frameset> runs in O(N) time",
+    )
     require(
         extract_and_admit_html_v0(("<a>" * 8000) + "<p>Done</p>", max_object_depth=64) == ([("html:paragraph", "Done")], False),
         "8,000 unclosed <a> tags close siblings via adoption agency at depth 3 in linear time",
@@ -9759,10 +9842,15 @@ def main() -> None:
         ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_object_depth": 1, "max_output_bytes": 0}, "requires max_object_depth >= 2"),
         ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_content_operators": 1, "max_output_bytes": 0}, "requires max_content_operators >= 2"),
         ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_positioned_glyphs": 1, "max_output_bytes": 128}, "impossible with max_positioned_glyphs=1"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 4, "max_output_bytes": 3, "max_objects": 3}, "feasible text pages requires max_output_bytes >= 5"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 4, "max_output_bytes": 3, "max_content_operators": 2}, "feasible text pages requires max_output_bytes >= 5"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 4, "max_positioned_glyphs": 3, "max_objects": 3}, "feasible text pages requires max_positioned_glyphs >= 4"),
         # OOXML archive-entry, depth, and stream-vs-total precedence prerequisites:
         ("ooxml", "docx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_archive_entries": 1, "max_output_bytes": 0}, "requires max_archive_entries >= 2"),
         ("ooxml", "xlsx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_archive_entries": 3, "max_output_bytes": 0}, "requires max_archive_entries >= 4"),
-        ("ooxml", "pptx", 500, "limit_exceeded", "max_pages", {"state": "unencrypted"}, {"max_archive_entries": 3, "max_pages": 0}, "requires max_archive_entries >= 4"),
+        ("ooxml", "pptx", 500, "limit_exceeded", "max_pages", {"state": "unencrypted"}, {"max_archive_entries": 2, "max_pages": 0}, "requires max_archive_entries >= 3"),
+        ("ooxml", "pptx", 500, "limit_exceeded", "max_pages", {"state": "unencrypted"}, {"max_archive_entries": 3, "max_pages": 1}, "requires max_archive_entries >= 4"),
+        ("ooxml", "pptx", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 4, "max_output_bytes": 3, "max_total_decoded_bytes": 90}, "infeasible under joint page/stream/total/output budgets"),
         ("ooxml", "docx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_object_depth": 3, "max_output_bytes": 0}, "requires max_object_depth >= 4"),
         ("ooxml", "xlsx", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_object_depth": 4, "max_blocks": 0}, "requires max_object_depth >= 5"),
         ("ooxml", "pptx", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_object_depth": 4, "max_blocks": 0}, "requires max_object_depth >= 5"),
@@ -9786,6 +9874,61 @@ def main() -> None:
             f"contradictory {cb_knd} {cb_code} refusal ({cb_ovr}) rejected",
             expected_substr=cb_msg,
         )
+
+    # PPTX max_pages=0 boundary positives (3 archive entries: [Content_Types].xml, presentation.xml, presentation.xml.rels; slide 1 unopened):
+    pptx_mp0_ref_lim = copy.deepcopy(ref_base_lim)
+    pptx_mp0_ref_lim["budgets"]["max_pages"] = 0  # type: ignore[index]
+    pptx_mp0_ref_lim["budgets"]["max_archive_entries"] = 3  # type: ignore[index]
+    pptx_mp0_ref_rec = copy.deepcopy(ex4_rec)
+    pptx_mp0_ref_rec["engine"] = {"name": "docprims", "tree": "rust", "version": "0.2.0"}
+    pptx_mp0_ref_rec["format"] = {"family": "ooxml", "kind": "pptx"}
+    pptx_mp0_ref_rec["input_bytes"] = 500
+    pptx_mp0_ref_rec["security_posture"] = {"state": "unencrypted"}
+    pptx_mp0_ref_rec["refusal"] = {"kind": "limit_exceeded", "code": "max_pages", "budget": 0}
+    check_refused_bundle_semantics("pptx-maxpages0-entries3-refuse-ok", pptx_mp0_ref_rec, pptx_mp0_ref_lim)
+
+    pptx_mp0_tr_lim = copy.deepcopy(pptx_mp0_ref_lim)
+    pptx_mp0_tr_lim["output_overflow"] = "truncate_partial"
+    pptx_mp0_tr_doc: dict[str, object] = {
+        "capabilities": ["contract: docprims-extraction/v0"],
+        "quality": {"status": "partial", "reasons": ["limit_truncated"]},
+        "text": "",
+        "pages": [],
+        "blocks": [],
+    }
+    pptx_mp0_tr_rec = copy.deepcopy(pptx_100_pics_rec)
+    pptx_mp0_tr_rec["format"] = {"family": "ooxml", "kind": "pptx"}
+    pptx_mp0_tr_rec["input_bytes"] = 500
+    pptx_mp0_tr_rec["quality"] = copy.deepcopy(pptx_mp0_tr_doc["quality"])
+    pptx_mp0_tr_cov = copy.deepcopy(pptx_100_pics_cov)
+    pptx_mp0_tr_cov["coverage_state"] = "partial"
+    pptx_mp0_tr_cov["subject"] = {"subject_uri": "urn:docprims:receipt:" + ("ef" * 32)}
+    pptx_mp0_tr_cov["claims"] = [
+        {"scope": {"prefix": "pages"}, "basis": "confirmed", "method": "enumerated", "volume": {"unit": "pages_enumerated", "observed": 0, "expected": 1}}
+    ]
+    pptx_mp0_tr_cov["gaps"] = [{"code": "limit_truncated", "scope": {"prefix": "pages"}}]
+    check_ok_bundle_semantics(
+        "pptx-maxpages0-entries3-trunc-ok",
+        pptx_mp0_tr_rec,
+        pptx_mp0_tr_doc,
+        pptx_mp0_tr_lim,
+        cov=pptx_mp0_tr_cov,
+        expected_subject_uri="urn:docprims:receipt:" + ("ef" * 32),
+    )
+    pptx_mp0_tr_e2_lim = copy.deepcopy(pptx_mp0_tr_lim)
+    pptx_mp0_tr_e2_lim["budgets"]["max_archive_entries"] = 2  # type: ignore[index]
+    assert_semantic_failure(
+        lambda: check_ok_bundle_semantics(
+            "pptx-maxpages0-entries2-trunc-bad",
+            pptx_mp0_tr_rec,
+            pptx_mp0_tr_doc,
+            pptx_mp0_tr_e2_lim,
+            cov=pptx_mp0_tr_cov,
+            expected_subject_uri="urn:docprims:receipt:" + ("ef" * 32),
+        ),
+        "PPTX max_pages=0 truncate_partial still requires >= 3 mandatory archive entries",
+        expected_substr="requires max_archive_entries >= 3",
+    )
 
     # 6) HTML & Markdown block-syntax minimum input_bytes and truncation feasibility controls:
     for h_kind, min_b in (
