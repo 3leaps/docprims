@@ -971,6 +971,8 @@ class DomNode:
     parent: DomNode | None = None
     children: list[DomNode] = field(default_factory=list)
     template_frag: DomNode | None = None
+    dom_depth: int = 0
+    closed_sub_height: int = 0
 
 
 def parse_tag_tail(src: str, pos: int, is_end: bool, initial_name: str) -> tuple[TagTok | None, int]:
@@ -1390,14 +1392,39 @@ def _is_default_barrier_dom_node(node: DomNode) -> bool:
     return False
 
 
-class _IndexedOpenStack(list):  # type: ignore[type-arg]
-    """O(1)-indexed stack of open HTML5 elements preserving list indexing/iteration while eliminating
-    quadratic membership and scope scans on deeply nested open tags."""
+MODE_LANDMARK_HTML = frozenset(
+    {
+        "select",
+        "td",
+        "th",
+        "tr",
+        "tbody",
+        "thead",
+        "tfoot",
+        "caption",
+        "colgroup",
+        "table",
+        "template",
+        "head",
+        "body",
+        "frameset",
+        "html",
+    }
+)
 
-    def __init__(self) -> None:
+
+class _IndexedOpenStack(list):  # type: ignore[type-arg]
+    """O(1)-indexed stack of open HTML5 elements with suffix-only O(len - start_idx) updates
+    (never scanning full position maps or tag dictionaries on local top-of-stack mutations)."""
+
+    def __init__(self, on_pop_cb: object = None) -> None:
         super().__init__()
+        self._on_pop_cb = on_pop_cb
         self.id_to_pos: dict[int, int] = {}
         self.html_pos: dict[str, list[int]] = {}
+        self.any_lower_pos: dict[str, list[int]] = {}
+        self.html_ns_pos: list[int] = []
+        self.mode_landmarks: list[int] = []
         self.default_barriers: list[int] = []
         self.button_barriers: list[int] = []
         self.list_barriers: list[int] = []
@@ -1408,8 +1435,13 @@ class _IndexedOpenStack(list):  # type: ignore[type-arg]
 
     def _index_push(self, idx: int, node: DomNode) -> None:
         self.id_to_pos[node.nid] = idx
+        lname = node.name if node.ns == "html" else ascii_lower(node.name)
+        self.any_lower_pos.setdefault(lname, []).append(idx)
         if node.ns == "html":
+            self.html_ns_pos.append(idx)
             self.html_pos.setdefault(node.name, []).append(idx)
+            if node.name in MODE_LANDMARK_HTML:
+                self.mode_landmarks.append(idx)
             if node.name == "button":
                 self.button_barriers.append(idx)
             elif node.name in ("ol", "ul"):
@@ -1427,12 +1459,24 @@ class _IndexedOpenStack(list):  # type: ignore[type-arg]
             if not (node.ns == "html" and node.name in ("address", "div", "p")):
                 self.extra_special_pos.append(idx)
 
-    def _index_pop(self, idx: int, node: DomNode) -> None:
+    def _index_pop(self, idx: int, node: DomNode, notify_closed: bool = True) -> None:
         self.id_to_pos.pop(node.nid, None)
+        lname = node.name if node.ns == "html" else ascii_lower(node.name)
+        aplist = self.any_lower_pos.get(lname)
+        if aplist and aplist[-1] == idx:
+            aplist.pop()
+            if not aplist:
+                del self.any_lower_pos[lname]
         if node.ns == "html":
+            if self.html_ns_pos and self.html_ns_pos[-1] == idx:
+                self.html_ns_pos.pop()
             plist = self.html_pos.get(node.name)
             if plist and plist[-1] == idx:
                 plist.pop()
+                if not plist:
+                    del self.html_pos[node.name]
+            if node.name in MODE_LANDMARK_HTML and self.mode_landmarks and self.mode_landmarks[-1] == idx:
+                self.mode_landmarks.pop()
             if node.name == "button" and self.button_barriers and self.button_barriers[-1] == idx:
                 self.button_barriers.pop()
             elif node.name in ("ol", "ul") and self.list_barriers and self.list_barriers[-1] == idx:
@@ -1450,41 +1494,14 @@ class _IndexedOpenStack(list):  # type: ignore[type-arg]
             self.special_pos.pop()
         if self.extra_special_pos and self.extra_special_pos[-1] == idx:
             self.extra_special_pos.pop()
+        if notify_closed and self._on_pop_cb is not None:
+            self._on_pop_cb(node)  # type: ignore[operator]
 
-    def _rebuild_from(self, start_idx: int = 0) -> None:
-        if start_idx == 0:
-            self.id_to_pos.clear()
-            self.html_pos.clear()
-            self.default_barriers.clear()
-            self.button_barriers.clear()
-            self.list_barriers.clear()
-            self.table_barriers.clear()
-            self.non_select_opts.clear()
-            self.special_pos.clear()
-            self.extra_special_pos.clear()
-            for idx, node in enumerate(self):
-                self._index_push(idx, node)
-            return
-        # Trim all position entries >= start_idx and re-push tail `self[start_idx:]`
-        for nid, pos in list(self.id_to_pos.items()):
-            if pos >= start_idx:
-                del self.id_to_pos[nid]
-        for plist in self.html_pos.values():
-            while plist and plist[-1] >= start_idx:
-                plist.pop()
-        for blist in (
-            self.default_barriers,
-            self.button_barriers,
-            self.list_barriers,
-            self.table_barriers,
-            self.non_select_opts,
-            self.special_pos,
-            self.extra_special_pos,
-        ):
-            while blist and blist[-1] >= start_idx:
-                blist.pop()
-        for offset, node in enumerate(super().__getitem__(slice(start_idx, None))):
-            self._index_push(start_idx + offset, node)
+    def _pop_raw_no_notify(self) -> DomNode:
+        idx = len(self) - 1
+        node: DomNode = super().pop()
+        self._index_pop(idx, node, notify_closed=False)
+        return node
 
     def __contains__(self, item: object) -> bool:
         return isinstance(item, DomNode) and item.nid in self.id_to_pos
@@ -1498,47 +1515,93 @@ class _IndexedOpenStack(list):  # type: ignore[type-arg]
         if index in (-1, len(self) - 1):
             idx = len(self) - 1
             node: DomNode = super().pop()
-            self._index_pop(idx, node)
+            self._index_pop(idx, node, notify_closed=True)
             return node
         real_idx = index if index >= 0 else len(self) + index
-        node = super().pop(real_idx)
-        self._rebuild_from(real_idx)
-        return node
+        after_tail: list[DomNode] = [self._pop_raw_no_notify() for _ in range(len(self) - 1 - real_idx)]
+        after_tail.reverse()
+        target_node = self.pop()
+        for n in after_tail:
+            self.append(n)
+        return target_node
 
     def __delitem__(self, key: int | slice) -> None:  # type: ignore[override]
         if isinstance(key, slice):
             start, stop, step = key.indices(len(self))
-            if step == 1 and stop == len(self):
+            if step == 1:
+                if stop == len(self):
+                    while len(self) > start:
+                        self.pop()
+                    return
+                if start >= stop:
+                    return
+                after_tail = [self._pop_raw_no_notify() for _ in range(len(self) - stop)]
+                after_tail.reverse()
                 while len(self) > start:
                     self.pop()
+                for n in after_tail:
+                    self.append(n)
                 return
-            super().__delitem__(key)
-            self._rebuild_from(start if step > 0 else 0)
+            kept = [super().__getitem__(i) for i in range(len(self)) if i not in set(range(start, stop, step))]
+            while len(self) > 0:
+                self._pop_raw_no_notify()
+            for n in kept:
+                self.append(n)
             return
         real_idx = key if key >= 0 else len(self) + key
         if real_idx == len(self) - 1:
             self.pop()
             return
-        super().__delitem__(real_idx)
-        self._rebuild_from(real_idx)
+        self.pop(real_idx)
 
     def __setitem__(self, key: int | slice, val: object) -> None:  # type: ignore[override]
         if isinstance(key, int):
             real_idx = key if key >= 0 else len(self) + key
-            super().__setitem__(real_idx, val)
-            self._rebuild_from(real_idx)
+            self[real_idx : real_idx + 1] = [val]  # type: ignore[list-item]
             return
-        start, _, step = key.indices(len(self))
-        super().__setitem__(key, val)  # type: ignore[assignment]
-        self._rebuild_from(start if step == 1 else 0)
+        start, stop, step = key.indices(len(self))
+        vals = list(val)  # type: ignore[call-overload]
+        if step == 1:
+            after_tail = [self._pop_raw_no_notify() for _ in range(len(self) - stop)]
+            after_tail.reverse()
+            new_nids = {n.nid for n in vals}
+            while len(self) > start:
+                idx_top = len(self) - 1
+                old_top: DomNode = super().pop()
+                self._index_pop(idx_top, old_top, notify_closed=(old_top.nid not in new_nids))
+            for n in vals:
+                self.append(n)
+            for n in after_tail:
+                self.append(n)
+            return
+        super().__setitem__(key, vals)
+        snap = list(super().__iter__())
+        super().clear()
+        self.id_to_pos.clear()
+        self.html_pos.clear()
+        self.any_lower_pos.clear()
+        self.html_ns_pos.clear()
+        self.mode_landmarks.clear()
+        self.default_barriers.clear()
+        self.button_barriers.clear()
+        self.list_barriers.clear()
+        self.table_barriers.clear()
+        self.non_select_opts.clear()
+        self.special_pos.clear()
+        self.extra_special_pos.clear()
+        for n in snap:
+            self.append(n)
 
     def insert(self, index: int, node: DomNode) -> None:  # type: ignore[override]
         real_idx = max(0, min(len(self), index if index >= 0 else len(self) + index))
         if real_idx == len(self):
             self.append(node)
             return
-        super().insert(real_idx, node)
-        self._rebuild_from(real_idx)
+        after_tail = [self._pop_raw_no_notify() for _ in range(len(self) - real_idx)]
+        after_tail.reverse()
+        self.append(node)
+        for n in after_tail:
+            self.append(n)
 
     def remove(self, node: DomNode) -> None:  # type: ignore[override]
         pos = self.id_to_pos.get(node.nid)
@@ -1548,6 +1611,10 @@ class _IndexedOpenStack(list):  # type: ignore[type-arg]
 
     def last_html_pos(self, name: str) -> int:
         plist = self.html_pos.get(name)
+        return plist[-1] if plist else -1
+
+    def last_any_lower_pos(self, lname: str) -> int:
+        plist = self.any_lower_pos.get(lname)
         return plist[-1] if plist else -1
 
     def last_barrier_pos(self, mode: str) -> int:
@@ -1564,21 +1631,27 @@ class _IndexedOpenStack(list):  # type: ignore[type-arg]
 
 
 class Html5DocumentParser:
-    def __init__(self) -> None:
+    def __init__(self, max_object_depth: int | None = None) -> None:
         self._next_id = 1
+        self.max_object_depth = max_object_depth
+        self._discarding_body = False
+        self._body_doomed_if_kept = False
         self.doc = self._make_node("doc")
         self.mode = "initial"
         self.orig_mode: str | None = None
         self.template_modes: list[str] = []
-        self.open_elems: _IndexedOpenStack = _IndexedOpenStack()
+        self.open_elems: _IndexedOpenStack = _IndexedOpenStack(on_pop_cb=self._on_open_elem_closed)
         self.active_fmt: list[tuple[DomNode, TagTok] | None] = []  # None == Marker
+        self._fmt_marker_positions: list[int] = []
+        self._fmt_pos_by_nid: dict[int, int] = {}
         self._fmt_key_buckets: list[dict[tuple[str, tuple[tuple[str, str], ...]], list[int]]] = [{}]
-        self._fmt_tag_counts: list[dict[str, int]] = [{}]
+        self._fmt_tag_nids: list[dict[str, list[int]]] = [{}]
         self._fmt_all_live_nids: set[int] = set()
+        self._open_fmt_heap: list[tuple[int, int]] = []
         self._fmt_tombstones: set[int] = set()
         self.head_elem: DomNode | None = None
         self.form_elem: DomNode | None = None
-        self.frameset_ok = True
+        self._frameset_ok = True
         self.quirks = False
         self.ignore_lf = False
         self.foster_parenting = False
@@ -1587,10 +1660,98 @@ class Html5DocumentParser:
         self.tok_state = "DATA"
         self.last_start_tag = ""
 
+    @property
+    def frameset_ok(self) -> bool:
+        return self._frameset_ok
+
+    @frameset_ok.setter
+    def frameset_ok(self, val: bool) -> None:
+        self._frameset_ok = val
+        if not val and self._body_doomed_if_kept and self.max_object_depth is not None:
+            raise ControlFailure(f"limit_exceeded: max_object_depth (>{self.max_object_depth})")
+
+    def _min_open_live_fmt_pos(self) -> int:
+        while self._open_fmt_heap:
+            spos, fnid = self._open_fmt_heap[0]
+            if fnid not in self._fmt_all_live_nids:
+                heapq.heappop(self._open_fmt_heap)
+                continue
+            cur_pos = self.open_elems.id_to_pos.get(fnid, -1)
+            if cur_pos < 0:
+                heapq.heappop(self._open_fmt_heap)
+                continue
+            if cur_pos != spos:
+                heapq.heapreplace(self._open_fmt_heap, (cur_pos, fnid))
+                continue
+            return cur_pos
+        return -1
+
+    def _check_unmovable_open_depth(self, node: DomNode) -> None:
+        """If `node` is placed on `open_elems` at or below every live active-formatting element currently on
+        `open_elems`, no future adoption-agency step can ever reparent `node` or its ancestors."""
+        if self.max_object_depth is None or node.dom_depth <= self.max_object_depth:
+            return
+        min_fpos = self._min_open_live_fmt_pos()
+        if min_fpos >= 0:
+            npos = self.open_elems.id_to_pos.get(node.nid, len(self.open_elems))
+            if min_fpos < npos:
+                return
+        in_del_body = (
+            self._frameset_ok
+            and len(self.open_elems) >= 2
+            and self.open_elems[1].ns == "html"
+            and self.open_elems[1].name == "body"
+        )
+        if in_del_body:
+            self._body_doomed_if_kept = True
+        else:
+            raise ControlFailure(f"limit_exceeded: max_object_depth ({node.dom_depth} > {self.max_object_depth})")
+
+    def _on_open_elem_closed(self, node: DomNode) -> None:
+        if self._discarding_body or node.kind != "el":
+            return
+        if node.closed_sub_height < 1:
+            node.closed_sub_height = 1
+        p = node.parent
+        if p is self.doc:
+            min_self_depth = 1
+        elif p is not None and p.parent is self.doc:
+            min_self_depth = 2
+        else:
+            min_self_depth = 3
+        min_final_depth = (min_self_depth - 1) + node.closed_sub_height
+
+        # Propagate closed subtree height to parent in O(1)
+        if p is not None and p.kind == "frag":
+            if node.closed_sub_height > p.closed_sub_height:
+                p.closed_sub_height = node.closed_sub_height
+            p = p.parent
+        if p is not None and p.kind == "el":
+            cand_h = 1 + node.closed_sub_height
+            if cand_h > p.closed_sub_height:
+                p.closed_sub_height = cand_h
+
+        if self.max_object_depth is not None and min_final_depth > self.max_object_depth:
+            in_del_body = self._frameset_ok and (
+                (len(self.open_elems) >= 2 and self.open_elems[1].ns == "html" and self.open_elems[1].name == "body")
+                or (node.ns == "html" and node.name == "body")
+            )
+            if in_del_body:
+                self._body_doomed_if_kept = True
+            else:
+                raise ControlFailure(f"limit_exceeded: max_object_depth ({min_final_depth} > {self.max_object_depth})")
+
     def _make_node(self, kind: str, name: str = "", ns: str = "html", attrs: list[tuple[str, str]] | None = None) -> DomNode:
         nid = self._next_id
         self._next_id += 1
-        node = DomNode(nid=nid, kind=kind, name=name, ns=ns, attrs=list(attrs) if attrs else [])
+        node = DomNode(
+            nid=nid,
+            kind=kind,
+            name=name,
+            ns=ns,
+            attrs=list(attrs) if attrs else [],
+            closed_sub_height=1 if kind == "el" else 0,
+        )
         if kind == "el" and ns == "html" and name == "template":
             frag = DomNode(nid=self._next_id, kind="frag")
             self._next_id += 1
@@ -1660,6 +1821,12 @@ class Html5DocumentParser:
                     break
         child.parent = None
 
+    def _set_attached_dom_depth(self, parent: DomNode, child: DomNode) -> None:
+        if child.kind != "el":
+            return
+        p_el = parent.parent if parent.kind == "frag" else parent
+        child.dom_depth = 1 if (p_el is None or p_el.kind == "doc") else (p_el.dom_depth + 1)
+
     def _append_child(self, parent: DomNode, child: DomNode) -> None:
         if child.parent is not None:
             self._detach_child(child)
@@ -1667,6 +1834,7 @@ class Html5DocumentParser:
             parent.children[-1].name += child.name
             return
         child.parent = parent
+        self._set_attached_dom_depth(parent, child)
         parent.children.append(child)
 
     def _insert_before(self, parent: DomNode, sibling: DomNode, child: DomNode) -> None:
@@ -1684,6 +1852,7 @@ class Html5DocumentParser:
             ch_list[idx - 1].name += child.name
             return
         child.parent = parent
+        self._set_attached_dom_depth(parent, child)
         ch_list.insert(idx, child)
 
     def _insert_appropriately(self, child: DomNode, override_target: DomNode | None = None) -> None:
@@ -1715,6 +1884,9 @@ class Html5DocumentParser:
         self._insert_appropriately(el)
         if push:
             self.open_elems.append(el)
+            self._check_unmovable_open_depth(el)
+        else:
+            self._on_open_elem_closed(el)
         return el
 
     def _append_text(self, text: str) -> None:
@@ -1754,50 +1926,75 @@ class Html5DocumentParser:
             self._gen_implied(except_html="p")
             self._pop_until_html({"p"})
 
+    def _last_fmt_marker_pos(self) -> int:
+        return self._fmt_marker_positions[-1] if self._fmt_marker_positions else -1
+
+    def _resync_fmt_positions_from(self, start_idx: int) -> None:
+        for idx in range(start_idx, len(self.active_fmt)):
+            ent = self.active_fmt[idx]
+            if ent is not None and ent[0].nid not in self._fmt_tombstones:
+                self._fmt_pos_by_nid[ent[0].nid] = idx
+
     def _push_fmt_marker(self) -> None:
         self._compact_fmt_if_needed(force=True)
+        self._fmt_marker_positions.append(len(self.active_fmt))
         self.active_fmt.append(None)
         self._fmt_key_buckets.append({})
-        self._fmt_tag_counts.append({})
+        self._fmt_tag_nids.append({})
 
     def _compact_fmt_if_needed(self, force: bool = False) -> None:
         if not self._fmt_tombstones:
             return
         if not force and len(self._fmt_tombstones) * 2 < len(self.active_fmt):
             return
-        self.active_fmt = [
-            e for e in self.active_fmt if e is None or e[0].nid not in self._fmt_tombstones
-        ]
+        new_fmt: list[tuple[DomNode, TagTok] | None] = []
+        self._fmt_marker_positions.clear()
+        self._fmt_pos_by_nid.clear()
+        for ent in self.active_fmt:
+            if ent is None:
+                self._fmt_marker_positions.append(len(new_fmt))
+                new_fmt.append(None)
+            elif ent[0].nid not in self._fmt_tombstones:
+                self._fmt_pos_by_nid[ent[0].nid] = len(new_fmt)
+                new_fmt.append(ent)
+        self.active_fmt = new_fmt
         self._fmt_tombstones.clear()
 
     def _clear_fmt_to_marker(self) -> None:
         while self.active_fmt:
             entry = self.active_fmt.pop()
             if entry is None:
+                if self._fmt_marker_positions:
+                    self._fmt_marker_positions.pop()
                 break
             self._fmt_tombstones.discard(entry[0].nid)
             self._fmt_all_live_nids.discard(entry[0].nid)
+            self._fmt_pos_by_nid.pop(entry[0].nid, None)
         if len(self._fmt_key_buckets) > 1:
             self._fmt_key_buckets.pop()
-            self._fmt_tag_counts.pop()
+            self._fmt_tag_nids.pop()
         else:
             self._fmt_key_buckets[0].clear()
-            self._fmt_tag_counts[0].clear()
+            self._fmt_tag_nids[0].clear()
 
     def _push_fmt(self, el: DomNode, tag: TagTok) -> None:
         # O(1) Noah's Ark clause: at most 3 equivalent active formatting elements since last marker
         fkey = (tag.name, tuple(sorted(tag.attrs)))
         bucket = self._fmt_key_buckets[-1].setdefault(fkey, [])
-        tcounts = self._fmt_tag_counts[-1]
+        tnids = self._fmt_tag_nids[-1].setdefault(tag.name, [])
         if len(bucket) >= 3:
             evicted_nid = bucket.pop(0)
             self._fmt_tombstones.add(evicted_nid)
             self._fmt_all_live_nids.discard(evicted_nid)
-            tcounts[tag.name] = max(0, tcounts.get(tag.name, 0) - 1)
+            self._fmt_pos_by_nid.pop(evicted_nid, None)
+            if evicted_nid in tnids:
+                tnids.remove(evicted_nid)
             self._compact_fmt_if_needed()
         bucket.append(el.nid)
+        tnids.append(el.nid)
         self._fmt_all_live_nids.add(el.nid)
-        tcounts[tag.name] = tcounts.get(tag.name, 0) + 1
+        heapq.heappush(self._open_fmt_heap, (self.open_elems.id_to_pos.get(el.nid, 0), el.nid))
+        self._fmt_pos_by_nid[el.nid] = len(self.active_fmt)
         self.active_fmt.append((el, tag))
 
     def _fmt_remove_top_at(self, idx: int) -> None:
@@ -1806,51 +2003,60 @@ class Html5DocumentParser:
         el, tag = ent
         self._fmt_all_live_nids.discard(el.nid)
         self._fmt_tombstones.discard(el.nid)
+        self._fmt_pos_by_nid.pop(el.nid, None)
         fkey = (tag.name, tuple(sorted(tag.attrs)))
         b = self._fmt_key_buckets[-1].get(fkey)
         if b and el.nid in b:
             b.remove(el.nid)
-        tcounts = self._fmt_tag_counts[-1]
-        tcounts[tag.name] = max(0, tcounts.get(tag.name, 0) - 1)
+        tnids = self._fmt_tag_nids[-1].get(tag.name)
+        if tnids and el.nid in tnids:
+            tnids.remove(el.nid)
+        self._resync_fmt_positions_from(idx)
 
-    def _fmt_replace_nid_in_top_bucket(self, old_nid: int, new_nid: int, tag: TagTok, moved_later: bool = False) -> None:
+    def _fmt_replace_nid_in_top_bucket(
+        self,
+        old_nid: int,
+        new_nid: int,
+        new_pos: int,
+        tag: TagTok,
+        moved_later: bool = False,
+    ) -> None:
         self._fmt_all_live_nids.discard(old_nid)
         self._fmt_all_live_nids.add(new_nid)
+        heapq.heappush(self._open_fmt_heap, (self.open_elems.id_to_pos.get(new_nid, 0), new_nid))
+        self._fmt_pos_by_nid.pop(old_nid, None)
+        self._fmt_pos_by_nid[new_nid] = new_pos
+        tnids = self._fmt_tag_nids[-1].get(tag.name)
+        if tnids:
+            for k in range(len(tnids) - 1, -1, -1):
+                if tnids[k] == old_nid:
+                    if moved_later:
+                        del tnids[k]
+                        # Insert sorted by current _fmt_pos_by_nid
+                        ins_k = len(tnids)
+                        while ins_k > 0 and self._fmt_pos_by_nid.get(tnids[ins_k - 1], -1) > new_pos:
+                            ins_k -= 1
+                        tnids.insert(ins_k, new_nid)
+                    else:
+                        tnids[k] = new_nid
+                    break
         fkey = (tag.name, tuple(sorted(tag.attrs)))
         b = self._fmt_key_buckets[-1].get(fkey)
         if b:
+            for k, nid in enumerate(b):
+                if nid == old_nid:
+                    b[k] = new_nid
+                    break
             if moved_later and len(b) > 1:
-                # Re-sync relative order of at most 3 matching nids near top of active_fmt
-                target_nids = {nid for nid in b if nid != old_nid} | {new_nid}
-                ordered_rev: list[int] = []
-                for k in range(len(self.active_fmt) - 1, -1, -1):
-                    ent = self.active_fmt[k]
-                    if ent is None:
-                        break
-                    if ent[0].nid in target_nids:
-                        ordered_rev.append(ent[0].nid)
-                        if len(ordered_rev) == len(target_nids):
-                            break
-                ordered_rev.reverse()
-                b[:] = ordered_rev
-            else:
-                for k, nid in enumerate(b):
-                    if nid == old_nid:
-                        b[k] = new_nid
-                        break
+                b.sort(key=lambda nid: self._fmt_pos_by_nid.get(nid, -1))
 
     def _find_top_fmt_by_node(self, target_nid: int) -> int:
-        if target_nid not in self._fmt_all_live_nids:
-            return -1
-        for k in range(len(self.active_fmt) - 1, -1, -1):
-            ent = self.active_fmt[k]
-            if ent is None:
-                break
-            if ent[0].nid == target_nid:
-                return k
-        return -1
+        pos = self._fmt_pos_by_nid.get(target_nid, -1)
+        return pos if pos > self._last_fmt_marker_pos() else -1
 
     def _reconstruct_fmt(self) -> None:
+        if self._body_doomed_if_kept and self._frameset_ok:
+            return
         if self._fmt_tombstones:
             # Fast strip of trailing tombstones so `active_fmt[-1]` is live
             while self.active_fmt and self.active_fmt[-1] is not None and self.active_fmt[-1][0].nid in self._fmt_tombstones:
@@ -1881,29 +2087,24 @@ class Html5DocumentParser:
             old_el, tag = ent
             new_el = self._insert_html_el(tag, push=True)
             self.active_fmt[idx] = (new_el, tag)
-            self._fmt_replace_nid_in_top_bucket(old_el.nid, new_el.nid, tag)
+            self._fmt_replace_nid_in_top_bucket(old_el.nid, new_el.nid, idx, tag)
             idx += 1
 
     def _adoption_agency(self, subject: str) -> None:
         if self._cur_is_html(subject) and self._cur().nid not in self._fmt_all_live_nids:
             self.open_elems.pop()
             return
-        if self._fmt_tag_counts[-1].get(subject, 0) <= 0:
+        tnids = self._fmt_tag_nids[-1].get(subject)
+        if not tnids:
             self._any_other_end_in_body(subject)
             return
         self._compact_fmt_if_needed(force=True)
         for _ in range(8):
-            if self._fmt_tag_counts[-1].get(subject, 0) <= 0:
+            tnids = self._fmt_tag_nids[-1].get(subject)
+            if not tnids:
                 self._any_other_end_in_body(subject)
                 return
-            fmt_idx = -1
-            for idx in range(len(self.active_fmt) - 1, -1, -1):
-                ent = self.active_fmt[idx]
-                if ent is None:
-                    break
-                if ent[1].name == subject:
-                    fmt_idx = idx
-                    break
+            fmt_idx = self._find_top_fmt_by_node(tnids[-1])
             if fmt_idx == -1:
                 self._any_other_end_in_body(subject)
                 return
@@ -1944,7 +2145,7 @@ class Html5DocumentParser:
                 old_n_el, n_tag = self.active_fmt[af_pos]  # type: ignore[misc]
                 new_el = self._make_node("el", name=n_tag.name, ns="html", attrs=n_tag.attrs)
                 self.active_fmt[af_pos] = (new_el, n_tag)
-                self._fmt_replace_nid_in_top_bucket(old_n_el.nid, new_el.nid, n_tag)
+                self._fmt_replace_nid_in_top_bucket(old_n_el.nid, new_el.nid, af_pos, n_tag)
                 kept_reconstructed_rev.append(new_el)
                 node = new_el
                 if last_node is furthest_block:
@@ -1957,21 +2158,32 @@ class Html5DocumentParser:
             if furthest_block.children:
                 moved_children = furthest_block.children
                 furthest_block.children = []
+                max_moved_h = 0
                 for ch in moved_children:
                     ch.parent = None
+                    if ch.kind == "frag" and ch.closed_sub_height > max_moved_h:
+                        max_moved_h = ch.closed_sub_height
+                    elif ch.kind == "el" and ch.closed_sub_height > max_moved_h and ch.nid not in self.open_elems.id_to_pos:
+                        max_moved_h = ch.closed_sub_height
                     self._append_child(new_fmt_el, ch)
+                if max_moved_h > 0:
+                    new_fmt_el.closed_sub_height = 1 + max_moved_h
+                furthest_block.closed_sub_height = 1
             self._append_child(furthest_block, new_fmt_el)
 
             if bookmark_after is None:
                 rep_idx = self._find_top_fmt_by_node(fmt_el.nid)
                 self.active_fmt[rep_idx] = (new_fmt_el, fmt_tag)
-                self._fmt_replace_nid_in_top_bucket(fmt_el.nid, new_fmt_el.nid, fmt_tag, moved_later=False)
+                self._fmt_replace_nid_in_top_bucket(fmt_el.nid, new_fmt_el.nid, rep_idx, fmt_tag, moved_later=False)
             else:
                 ins_idx = self._find_top_fmt_by_node(bookmark_after.nid) + 1
                 self.active_fmt.insert(ins_idx, (new_fmt_el, fmt_tag))
+                self._resync_fmt_positions_from(ins_idx)
                 old_idx = self._find_top_fmt_by_node(fmt_el.nid)
                 del self.active_fmt[old_idx]
-                self._fmt_replace_nid_in_top_bucket(fmt_el.nid, new_fmt_el.nid, fmt_tag, moved_later=True)
+                self._resync_fmt_positions_from(min(ins_idx, old_idx))
+                new_pos = self._fmt_pos_by_nid[new_fmt_el.nid]
+                self._fmt_replace_nid_in_top_bucket(fmt_el.nid, new_fmt_el.nid, new_pos, fmt_tag, moved_later=True)
 
             kept_reconstructed_rev.reverse()
             self.open_elems[stack_idx : fb_idx + 1] = [*kept_reconstructed_rev, furthest_block, new_fmt_el]
@@ -1989,21 +2201,18 @@ class Html5DocumentParser:
             del self.open_elems[tpos_after:]
 
     def _reset_insertion_mode(self) -> None:
-        for i in range(len(self.open_elems) - 1, -1, -1):
+        for i in reversed(self.open_elems.mode_landmarks):
             last = i == 0
             el = self.open_elems[i]
-            if el.ns != "html":
-                continue
             nm = el.name
             if nm == "select":
-                for anc in reversed(self.open_elems[:i]):
-                    if anc.ns == "html" and anc.name == "template":
-                        self.mode = "in_select"
-                        return
-                    if anc.ns == "html" and anc.name == "table":
-                        self.mode = "in_select_in_table"
-                        return
-                self.mode = "in_select"
+                tpl_list = self.open_elems.html_pos.get("template", [])
+                tbl_list = self.open_elems.html_pos.get("table", [])
+                ti = bisect.bisect_left(tpl_list, i) - 1
+                bi = bisect.bisect_left(tbl_list, i) - 1
+                tpl_anc = tpl_list[ti] if ti >= 0 else -1
+                tbl_anc = tbl_list[bi] if bi >= 0 else -1
+                self.mode = "in_select_in_table" if tbl_anc > tpl_anc else "in_select"
                 return
             if nm in ("td", "th") and not last:
                 self.mode = "in_cell"
@@ -2106,18 +2315,15 @@ class Html5DocumentParser:
                 self.open_elems.pop()
             self._dispatch_mode(self.mode, tok_kind, tag)
             return
-        first = True
-        idx = len(self.open_elems) - 1
-        while idx > 0:
-            node = self.open_elems[idx]
-            if not first and node.ns == "html":
-                self._dispatch_mode(self.mode, tok_kind, tag)
-                return
-            if ascii_lower(node.name) == tag.name:
-                del self.open_elems[idx:]
-                return
-            first = False
-            idx -= 1
+        last_html = self.open_elems.html_ns_pos[-1] if self.open_elems.html_ns_pos else -1
+        stop_idx = last_html if last_html > 0 else 0
+        match_pos = self.open_elems.last_any_lower_pos(tag.name)
+        if match_pos > stop_idx:
+            del self.open_elems[match_pos:]
+            return
+        if last_html > 0:
+            self._dispatch_mode(self.mode, tok_kind, tag)
+        return
 
     def _foster_in_body(self, tok_kind: str, tok_val: object) -> None:
         prev = self.foster_parenting
@@ -2420,7 +2626,12 @@ class Html5DocumentParser:
                     if body_node.parent is not None:
                         body_node.parent.children = [c for c in body_node.parent.children if c is not body_node]
                         body_node.parent = None
-                    del self.open_elems[1:]
+                    self._discarding_body = True
+                    try:
+                        del self.open_elems[1:]
+                    finally:
+                        self._discarding_body = False
+                    self._body_doomed_if_kept = False
                     self._insert_html_el(t, push=True)
                     self.mode = "in_frameset"
                     return
@@ -2476,21 +2687,20 @@ class Html5DocumentParser:
                     self.frameset_ok = False
                     return
                 if nm == "a":
-                    if self._fmt_tag_counts[-1].get("a", 0) > 0:
+                    a_nids = self._fmt_tag_nids[-1].get("a")
+                    if a_nids:
                         self._compact_fmt_if_needed(force=True)
-                        for idx in range(len(self.active_fmt) - 1, -1, -1):
-                            ent = self.active_fmt[idx]
-                            if ent is None:
-                                break
-                            if ent[1].name == "a":
-                                a_el = ent[0]
-                                self._adoption_agency("a")
-                                rem_idx = self._find_top_fmt_by_node(a_el.nid)
-                                if rem_idx != -1:
-                                    self._fmt_remove_top_at(rem_idx)
-                                if a_el in self.open_elems:
-                                    self.open_elems.remove(a_el)
-                                break
+                        a_idx = self._find_top_fmt_by_node(a_nids[-1])
+                        if a_idx != -1:
+                            a_ent = self.active_fmt[a_idx]
+                            assert a_ent is not None
+                            a_el = a_ent[0]
+                            self._adoption_agency("a")
+                            rem_idx = self._find_top_fmt_by_node(a_el.nid)
+                            if rem_idx != -1:
+                                self._fmt_remove_top_at(rem_idx)
+                            if a_el in self.open_elems:
+                                self.open_elems.remove(a_el)
                     self._reconstruct_fmt()
                     el = self._insert_html_el(t, push=True)
                     self._push_fmt(el, t)
@@ -3453,7 +3663,7 @@ def extract_and_admit_html_v0(
     2. Enforce `max_object_depth` (`root <html> == depth 1`) across the entire finalized DOM tree BEFORE leaf admission.
     3. Walk `selected_root` in finalized DOM pre-order and admit non-empty candidate leaves atomically, stopping
        DOM leaf traversal immediately upon the first rejected leaf under `truncate_partial`."""
-    doc = Html5DocumentParser().parse(raw_html)
+    doc = Html5DocumentParser(max_object_depth=max_object_depth).parse(raw_html)
     check_html_dom_depth_1based(doc, max_object_depth)
 
     def find_first_body(root: DomNode) -> DomNode | None:
@@ -6365,8 +6575,36 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
                 f"{stem}: output limit refusal requires output_overflow='refuse', got {lim_obj['output_overflow']!r}",
             )
 
-    # Length-provable Phase-3 framing & refusal feasibility constraints (§5.6)
+    # Length-provable Phase-3 framing, earlier-phase budget prerequisites & cross-budget precedence constraints (§5.1, §5.4, §5.6)
     if code not in ("max_input_bytes", "format_disabled", "format_not_implemented_in_tree", "unknown_format"):
+        is_paginated_fmt = fmt_kind in ("pdf", "pptx")
+        if code in ("max_blocks", "max_output_bytes"):
+            if is_paginated_fmt:
+                require(
+                    budgets["max_pages"] >= 1,
+                    f"{stem}: {fmt_kind} {code!r} refusal impossible with max_pages=0 (page cap refuses first)",
+                )
+            if code == "max_output_bytes":
+                min_req_blocks = 2 if is_paginated_fmt else 1
+                require(
+                    budgets["max_blocks"] >= min_req_blocks,
+                    f"{stem}: {fmt_kind} max_output_bytes refusal requires max_blocks >= {min_req_blocks} (max_blocks refuses first), got {budgets['max_blocks']}",
+                )
+            else:
+                b_cap = budgets["max_blocks"]
+                min_adm_leaves = max(0, b_cap - budgets["max_pages"], b_cap // 2) if is_paginated_fmt else b_cap
+                min_req_out = 0 if min_adm_leaves == 0 else (2 * min_adm_leaves - 1)
+                require(
+                    budgets["max_output_bytes"] >= min_req_out,
+                    f"{stem}: {fmt_kind} max_blocks={b_cap} refusal requires admitting >= {min_adm_leaves} prior leaves ({min_req_out} UTF-8 bytes), impossible with max_output_bytes={budgets['max_output_bytes']}",
+                )
+
+        if fmt_family in ("pdf", "ooxml") and code == "max_decoded_stream_bytes":
+            require(
+                budgets["max_decoded_stream_bytes"] <= budgets["max_total_decoded_bytes"],
+                f"{stem}: {fmt_kind} max_decoded_stream_bytes ({budgets['max_decoded_stream_bytes']}) > max_total_decoded_bytes ({budgets['max_total_decoded_bytes']}); total cap fires first (§5.4)",
+            )
+
         if code == "invalid_utf8":
             require(input_bytes >= 1, f"{stem}: invalid_utf8 refusal impossible on 0-byte input")
         elif fmt_family == "pdf":
@@ -6380,6 +6618,37 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
                         input_bytes > budgets["max_recovery_scan_bytes"],
                         f"{stem}: pdf max_recovery_scan_bytes refusal requires input_bytes ({input_bytes}) > budget ({budgets['max_recovery_scan_bytes']})",
                     )
+                if code in PDF_PHASE5_ONLY_CODES:
+                    min_pdf_objs = (3 + budgets["max_pages"]) if code == "max_pages" else 3
+                    require(
+                        budgets["max_objects"] >= min_pdf_objs,
+                        f"{stem}: pdf Phase-5 refusal {code!r} requires max_objects >= {min_pdf_objs} (Catalog + Pages + Page), got {budgets['max_objects']}",
+                    )
+                    require(
+                        budgets["max_object_depth"] >= 2,
+                        f"{stem}: pdf Phase-5 refusal {code!r} requires max_object_depth >= 2, got {budgets['max_object_depth']}",
+                    )
+                    if code != "max_pages":
+                        require(
+                            budgets["max_pages"] >= 1,
+                            f"{stem}: pdf intra-page refusal {code!r} impossible with max_pages=0 (max_pages refuses before opening page 1)",
+                        )
+                    if code in ("max_blocks", "max_output_bytes"):
+                        require(
+                            budgets["max_content_operators"] >= 2,
+                            f"{stem}: pdf {code!r} refusal requires max_content_operators >= 2, got {budgets['max_content_operators']}",
+                        )
+                        if code == "max_blocks":
+                            min_g = max(0, budgets["max_blocks"] - budgets["max_pages"], budgets["max_blocks"] // 2) + 1
+                            require(
+                                budgets["max_positioned_glyphs"] >= min_g,
+                                f"{stem}: pdf max_blocks={budgets['max_blocks']} refusal requires max_positioned_glyphs >= {min_g}, got {budgets['max_positioned_glyphs']}",
+                            )
+                        else:
+                            require(
+                                129 * budgets["max_positioned_glyphs"] - 1 > budgets["max_output_bytes"],
+                                f"{stem}: pdf max_output_bytes={budgets['max_output_bytes']} impossible with max_positioned_glyphs={budgets['max_positioned_glyphs']}",
+                            )
         elif fmt_family == "ooxml":
             if code == "encrypted_archive":
                 min_enc = 8 if posture.get("handler") == "ooxml-cfb" else 98
@@ -6389,28 +6658,112 @@ def check_refused_bundle_semantics(stem: str, rec: dict[str, object], lim_obj: d
                     22 + 46 * (budgets["max_archive_entries"] + 1) if code == "max_archive_entries" else 98
                 )
                 require(input_bytes >= min_zip, f"{stem}: ooxml refusal {code!r} requires input_bytes >= {min_zip}, got {input_bytes}")
+                if code not in ("missing_required_part", "max_archive_entries"):
+                    if fmt_kind == "docx":
+                        min_req_entries = 2
+                    elif fmt_kind == "xlsx":
+                        min_req_entries = 4 if code in ("max_blocks", "max_output_bytes") else 3
+                    else:
+                        min_req_entries = 4 if code in ("max_pages", "max_blocks", "max_output_bytes") else 3
+                    require(
+                        budgets["max_archive_entries"] >= min_req_entries,
+                        f"{stem}: {fmt_kind} refusal {code!r} requires max_archive_entries >= {min_req_entries}, got {budgets['max_archive_entries']}",
+                    )
+                    if fmt_kind == "pptx" and code == "max_pages":
+                        require(
+                            budgets["max_object_depth"] >= 3,
+                            f"{stem}: pptx max_pages refusal requires max_object_depth >= 3, got {budgets['max_object_depth']}",
+                        )
+                        _check_ooxml_stream_and_ratio_bounds(
+                            stem,
+                            "pptx",
+                            stream_mins=[15, 15, 15],
+                            min_total_decoded=45,
+                            max_possible_streams=3,
+                            input_bytes=input_bytes,
+                            budgets=budgets,
+                        )
+                    elif code in ("max_blocks", "max_output_bytes"):
+                        min_ooxml_d = 4 if fmt_kind == "docx" else 5
+                        require(
+                            budgets["max_object_depth"] >= min_ooxml_d,
+                            f"{stem}: {fmt_kind} {code!r} refusal requires max_object_depth >= {min_ooxml_d}, got {budgets['max_object_depth']}",
+                        )
+                        if fmt_kind == "docx":
+                            k_cand = (budgets["max_blocks"] + 1) if code == "max_blocks" else 1
+                            min_xml_pay = k_cand if code == "max_blocks" else (2 * (budgets["max_output_bytes"] + 1) + 2) // 3
+                            d_streams = [15, 15 + 10 * k_cand + min_xml_pay]
+                            _check_ooxml_stream_and_ratio_bounds(
+                                stem,
+                                "docx",
+                                stream_mins=d_streams,
+                                min_total_decoded=sum(d_streams),
+                                max_possible_streams=2,
+                                input_bytes=input_bytes,
+                                budgets=budgets,
+                            )
+                        elif fmt_kind == "xlsx":
+                            x_streams = [15, 15, 15, 41]
+                            _check_ooxml_stream_and_ratio_bounds(
+                                stem,
+                                "xlsx",
+                                stream_mins=x_streams,
+                                min_total_decoded=sum(x_streams),
+                                max_possible_streams=5,
+                                input_bytes=input_bytes,
+                                budgets=budgets,
+                            )
+                        else:
+                            p_streams = [15, 15, 15, 30]
+                            _check_ooxml_stream_and_ratio_bounds(
+                                stem,
+                                "pptx",
+                                stream_mins=p_streams,
+                                min_total_decoded=sum(p_streams),
+                                max_possible_streams=4,
+                                input_bytes=input_bytes,
+                                budgets=budgets,
+                            )
         elif fmt_family == "text":
             if fmt_kind == "xml":
                 if code == "max_object_depth":
                     min_xml_r = 3 * (budgets["max_object_depth"] + 1)
                     require(input_bytes >= min_xml_r, f"{stem}: xml max_object_depth={budgets['max_object_depth']} refusal requires input_bytes >= {min_xml_r}, got {input_bytes}")
                 elif code == "max_blocks":
-                    min_xml_b = 4 + (budgets["max_blocks"] + 1)
+                    k_xml_r = budgets["max_blocks"] + 1
+                    min_xml_d_req = 2 if k_xml_r >= 2 else 1
+                    require(
+                        budgets["max_object_depth"] >= min_xml_d_req,
+                        f"{stem}: xml max_blocks={budgets['max_blocks']} refusal requires max_object_depth >= {min_xml_d_req}, got {budgets['max_object_depth']}",
+                    )
+                    min_xml_p_tags = _min_streaming_xml_prefix_tags(k_xml_r, budgets["max_object_depth"])
+                    require(min_xml_p_tags is not None, f"{stem}: impossible xml max_blocks={budgets['max_blocks']} at max_object_depth={budgets['max_object_depth']}")
+                    assert min_xml_p_tags is not None
+                    min_xml_b = min_xml_p_tags + k_xml_r
                     require(input_bytes >= min_xml_b, f"{stem}: xml max_blocks={budgets['max_blocks']} refusal requires input_bytes >= {min_xml_b}, got {input_bytes}")
                 elif code == "max_output_bytes":
-                    min_xml_o = 3 + (budgets["max_output_bytes"] + 1)
+                    min_xml_o = 6 + (budgets["max_output_bytes"] + 1)
                     require(input_bytes >= min_xml_o, f"{stem}: xml max_output_bytes={budgets['max_output_bytes']} refusal requires input_bytes >= {min_xml_o}, got {input_bytes}")
             elif fmt_kind == "html":
                 if code == "max_object_depth":
                     d_bud = budgets["max_object_depth"]
-                    min_html_d = 0 if d_bud <= 1 else 3 * (d_bud - 1)
+                    if d_bud <= 1:
+                        min_html_d = 0
+                    else:
+                        delta_d = d_bud - 1
+                        min_html_d = 11 * (delta_d // 4) + 3 * (delta_d % 4)
                     require(input_bytes >= min_html_d, f"{stem}: html max_object_depth={d_bud} refusal requires input_bytes >= {min_html_d}, got {input_bytes}")
-                elif code == "max_blocks":
-                    min_html_b = 4 * (budgets["max_blocks"] + 1)
-                    require(input_bytes >= min_html_b, f"{stem}: html max_blocks={budgets['max_blocks']} refusal requires input_bytes >= {min_html_b}, got {input_bytes}")
-                elif code == "max_output_bytes":
-                    min_html_o = 3 + ((budgets["max_output_bytes"] + 1) + 2) // 3
-                    require(input_bytes >= min_html_o, f"{stem}: html max_output_bytes={budgets['max_output_bytes']} refusal requires input_bytes >= {min_html_o}, got {input_bytes}")
+                elif code in ("max_blocks", "max_output_bytes"):
+                    require(
+                        budgets["max_object_depth"] >= 3,
+                        f"{stem}: html {code!r} refusal requires max_object_depth >= 3 (whole-tree depth check runs first), got {budgets['max_object_depth']}",
+                    )
+                    if code == "max_blocks":
+                        min_html_b = 4 * (budgets["max_blocks"] + 1)
+                        require(input_bytes >= min_html_b, f"{stem}: html max_blocks={budgets['max_blocks']} refusal requires input_bytes >= {min_html_b}, got {input_bytes}")
+                    else:
+                        min_html_o = 3 + ((budgets["max_output_bytes"] + 1) + 2) // 3
+                        require(input_bytes >= min_html_o, f"{stem}: html max_output_bytes={budgets['max_output_bytes']} refusal requires input_bytes >= {min_html_o}, got {input_bytes}")
             elif fmt_kind == "markdown":
                 if code == "max_object_depth":
                     min_md_d = budgets["max_object_depth"]
@@ -9194,6 +9547,10 @@ def main() -> None:
         "".join(f"<b k={i}>" for i in range(4000)) + ("</i>" * 4000),
         "".join(f"<b k={i}>" for i in range(4000)) + "<p>X" + ("</b>" * 4000),
         "<p><button>" + ("<div>" * 8000),
+        ("<div>" * 8000) + ("<b><p>X</b></p>" * 8000),
+        ("<div>" * 8000) + ("<select></select>" * 8000),
+        "<svg>" + ("<g>" * 8000) + ("</x>" * 8000),
+        "<b>" + "".join(f"<i k={j}>" for j in range(4000)) + "<table>" + ("</b>" * 4000),
     ):
         assert_semantic_failure(
             lambda h=deep_html: extract_and_admit_html_v0(
@@ -9206,6 +9563,27 @@ def main() -> None:
             f"deep HTML ({deep_html[:20]!r}...) refuses max_object_depth=64 linearly even under zero output caps",
             expected_substr="limit_exceeded: max_object_depth",
         )
+    # Formatting-reconstruction node-growth controls (linear O(N) nodes before depth refusal + frameset/adoption-agency preservation):
+    for rec_n in (100, 200, 400):
+        rec_html = "<p>" + "".join(f"<b k={i}>" for i in range(rec_n)) + "X</p>" + ("<p>X</p>" * rec_n)
+        rec_p = Html5DocumentParser(max_object_depth=64)
+        assert_semantic_failure(
+            lambda p=rec_p, h=rec_html: p.parse(h),
+            f"formatting reconstruction N={rec_n} refuses max_object_depth=64 before quadratic node growth",
+            expected_substr="limit_exceeded: max_object_depth",
+        )
+        require(
+            rec_p._next_id <= rec_n + 16,
+            f"formatting reconstruction N={rec_n} allocated too many nodes ({rec_p._next_id} > {rec_n + 16})",
+        )
+    require(
+        extract_and_admit_html_v0(("<div>" * 65) + ("</div>" * 65) + "<frameset></frameset>", max_object_depth=64) == ([], False),
+        "<frameset> replacing <body> resets body depth doom and succeeds at depth 2",
+    )
+    require(
+        extract_and_admit_html_v0("<b>" + ("<span>" * 60) + "<div><p>X</b>", max_object_depth=64) == ([("html:paragraph", "X")], False),
+        "adoption agency lifting <div>+<p> from 60 <span>s succeeds at finalized depth 63",
+    )
     require(
         extract_and_admit_html_v0(("<a>" * 8000) + "<p>Done</p>", max_object_depth=64) == ([("html:paragraph", "Done")], False),
         "8,000 unclosed <a> tags close siblings via adoption agency at depth 3 in linear time",
@@ -9253,7 +9631,9 @@ def main() -> None:
     # 5) Refused-bundle input_bytes framing & phase-feasibility controls:
     ref_base_lim = copy.deepcopy(def_lim)
     for r_fam, r_knd, r_in_b, r_kind, r_code, r_post, r_bud_ovr, r_substr in (
-        ("text", "html", 0, "limit_exceeded", "max_object_depth", {"state": "unencrypted"}, None, "html max_object_depth=64 refusal requires input_bytes >= 189"),
+        ("text", "html", 0, "limit_exceeded", "max_object_depth", {"state": "unencrypted"}, None, "html max_object_depth=64 refusal requires input_bytes >= 174"),
+        ("text", "html", 10, "limit_exceeded", "max_object_depth", {"state": "unencrypted"}, {"max_object_depth": 5}, "html max_object_depth=5 refusal requires input_bytes >= 11"),
+        ("text", "html", 173, "limit_exceeded", "max_object_depth", {"state": "unencrypted"}, None, "html max_object_depth=64 refusal requires input_bytes >= 174"),
         ("text", "html", 0, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 0}, "html max_blocks=0 refusal requires input_bytes >= 4"),
         ("text", "html", 0, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_output_bytes": 0}, "html max_output_bytes=0 refusal requires input_bytes >= 4"),
         ("text", "html", 0, "malformed", "invalid_utf8", {"state": "uninspected"}, None, "invalid_utf8 refusal impossible on 0-byte input"),
@@ -9262,8 +9642,8 @@ def main() -> None:
         ("text", "markdown", 0, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_output_bytes": 0}, "markdown max_output_bytes=0 refusal requires input_bytes >= 1"),
         ("text", "markdown", 0, "malformed", "invalid_utf8", {"state": "uninspected"}, None, "invalid_utf8 refusal impossible on 0-byte input"),
         ("text", "xml", 0, "limit_exceeded", "max_object_depth", {"state": "unencrypted"}, {"max_object_depth": 1}, "xml max_object_depth=1 refusal requires input_bytes >= 6"),
-        ("text", "xml", 0, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 0}, "xml max_blocks=0 refusal requires input_bytes >= 5"),
-        ("text", "xml", 0, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_output_bytes": 0}, "xml max_output_bytes=0 refusal requires input_bytes >= 4"),
+        ("text", "xml", 0, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 0}, "xml max_blocks=0 refusal requires input_bytes >= 7"),
+        ("text", "xml", 0, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_output_bytes": 0}, "xml max_output_bytes=0 refusal requires input_bytes >= 7"),
         ("pdf", "pdf", 0, "limit_exceeded", "max_objects", {"state": "uninspected"}, None, "impossible with input_bytes=0 (< 8 bytes fails invalid_pdf_header)"),
         ("pdf", "pdf", 7, "malformed", "invalid_pdf_xref", {"state": "uninspected"}, None, "impossible with input_bytes=7 (< 8 bytes fails invalid_pdf_header)"),
         ("pdf", "pdf", 100, "limit_exceeded", "max_recovery_scan_bytes", {"state": "uninspected"}, None, "pdf max_recovery_scan_bytes refusal requires input_bytes (100) > budget"),
@@ -9320,6 +9700,92 @@ def main() -> None:
     docx_10_zip_rec["security_posture"] = {"state": "uninspected"}
     docx_10_zip_rec["refusal"] = {"kind": "malformed", "code": "invalid_zip"}
     check_refused_bundle_semantics("docx-10byte-invalid-zip-ok", docx_10_zip_rec, ref_base_lim)
+
+    # Implicit table/tbody/tr HTML depth-refusal boundary positives ('<table><td>' = 11 bytes @ depth 6; 174/176/188 bytes @ depth 65):
+    for h_d_witness, h_d_bud in (
+        ("<table><td>", 5),
+        ("<table><th>", 5),
+        (("<table><td>" * 15) + "<b><b><b>", 64),
+        ("<table><td>" * 16, 64),
+        ("<table><td>" + ("<b>" * 59), 64),
+    ):
+        assert_semantic_failure(
+            lambda w=h_d_witness, db=h_d_bud: extract_and_admit_html_v0(w, max_object_depth=db),
+            f"HTML witness ({len(h_d_witness)} bytes) genuinely refuses max_object_depth={h_d_bud}",
+            expected_substr="limit_exceeded: max_object_depth",
+        )
+        hw_lim = copy.deepcopy(ref_base_lim)
+        hw_lim["budgets"]["max_object_depth"] = h_d_bud  # type: ignore[index]
+        hw_rec = copy.deepcopy(html_d1_rec)
+        hw_rec["input_bytes"] = len(h_d_witness.encode("utf-8"))
+        hw_rec["refusal"] = {"kind": "limit_exceeded", "code": "max_object_depth", "budget": h_d_bud}
+        check_refused_bundle_semantics(f"html-implicit-table-depth-{h_d_bud}-{len(h_d_witness)}b-ok", hw_rec, hw_lim)
+
+    # Cross-budget prerequisite & precedence refused-bundle negative controls across all 7 formats:
+    for cb_fam, cb_knd, cb_in_b, cb_kind, cb_code, cb_post, cb_ovr, cb_msg in (
+        # max_output_bytes impossible when max_blocks refuses first (0 on non-paginated, 0/1 on paginated):
+        ("text", "html", 10, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_blocks": 0, "max_output_bytes": 0}, "requires max_blocks >= 1"),
+        ("text", "markdown", 10, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_blocks": 0, "max_output_bytes": 0}, "requires max_blocks >= 1"),
+        ("text", "xml", 10, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_blocks": 0, "max_output_bytes": 0}, "requires max_blocks >= 1"),
+        ("ooxml", "docx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_blocks": 0, "max_output_bytes": 0}, "requires max_blocks >= 1"),
+        ("ooxml", "xlsx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_blocks": 0, "max_output_bytes": 0}, "requires max_blocks >= 1"),
+        ("ooxml", "pptx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_blocks": 1, "max_output_bytes": 0}, "requires max_blocks >= 2"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_blocks": 1, "max_output_bytes": 0}, "requires max_blocks >= 2"),
+        # max_blocks impossible when max_output_bytes=0 refuses first on leaf #1:
+        ("text", "html", 20, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 1, "max_output_bytes": 0}, "impossible with max_output_bytes=0"),
+        ("text", "markdown", 20, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 1, "max_output_bytes": 0}, "impossible with max_output_bytes=0"),
+        ("text", "xml", 20, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 1, "max_output_bytes": 0}, "impossible with max_output_bytes=0"),
+        ("ooxml", "docx", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 1, "max_output_bytes": 0}, "impossible with max_output_bytes=0"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_blocks": 2, "max_output_bytes": 0}, "impossible with max_output_bytes=0"),
+        # max_pages=0 blocks all intra-page Phase-5 refusals on PDF and PPTX:
+        ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_pages": 0, "max_output_bytes": 0}, "impossible with max_pages=0"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_pages": 0, "max_blocks": 0}, "impossible with max_pages=0"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_xobject_depth", {"state": "unencrypted"}, {"max_pages": 0}, "impossible with max_pages=0"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_content_operators", {"state": "unencrypted"}, {"max_pages": 0}, "impossible with max_pages=0"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_positioned_glyphs", {"state": "unencrypted"}, {"max_pages": 0}, "impossible with max_pages=0"),
+        ("pdf", "pdf", 500, "unsupported", "unsupported_pdf_writing_mode", {"state": "unencrypted"}, {"max_pages": 0}, "impossible with max_pages=0"),
+        ("pdf", "pdf", 500, "malformed", "invalid_cmap", {"state": "unencrypted"}, {"max_pages": 0}, "impossible with max_pages=0"),
+        ("pdf", "pdf", 500, "malformed", "coordinate_overflow", {"state": "unencrypted"}, {"max_pages": 0}, "impossible with max_pages=0"),
+        ("ooxml", "pptx", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_pages": 0, "max_blocks": 0}, "impossible with max_pages=0"),
+        ("ooxml", "pptx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_pages": 0, "max_output_bytes": 0}, "impossible with max_pages=0"),
+        # HTML output/block refusals impossible when max_object_depth < 3 (whole-tree depth check runs first):
+        ("text", "html", 20, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_object_depth": 1, "max_blocks": 0}, "requires max_object_depth >= 3"),
+        ("text", "html", 20, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_object_depth": 2, "max_output_bytes": 0}, "requires max_object_depth >= 3"),
+        # XML max_blocks >= 1 impossible at max_object_depth=1:
+        ("text", "xml", 20, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_object_depth": 1, "max_blocks": 1}, "requires max_object_depth >= 2"),
+        # PDF Phase-5 refusals impossible with insufficient max_objects / max_object_depth / operators / glyphs:
+        ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_objects": 1, "max_output_bytes": 0}, "requires max_objects >= 3"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_pages", {"state": "unencrypted"}, {"max_pages": 2, "max_objects": 4}, "requires max_objects >= 5"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_object_depth": 1, "max_output_bytes": 0}, "requires max_object_depth >= 2"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_content_operators": 1, "max_output_bytes": 0}, "requires max_content_operators >= 2"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_positioned_glyphs": 1, "max_output_bytes": 128}, "impossible with max_positioned_glyphs=1"),
+        # OOXML archive-entry, depth, and stream-vs-total precedence prerequisites:
+        ("ooxml", "docx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_archive_entries": 1, "max_output_bytes": 0}, "requires max_archive_entries >= 2"),
+        ("ooxml", "xlsx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_archive_entries": 3, "max_output_bytes": 0}, "requires max_archive_entries >= 4"),
+        ("ooxml", "pptx", 500, "limit_exceeded", "max_pages", {"state": "unencrypted"}, {"max_archive_entries": 3, "max_pages": 0}, "requires max_archive_entries >= 4"),
+        ("ooxml", "docx", 500, "limit_exceeded", "max_output_bytes", {"state": "unencrypted"}, {"max_object_depth": 3, "max_output_bytes": 0}, "requires max_object_depth >= 4"),
+        ("ooxml", "xlsx", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_object_depth": 4, "max_blocks": 0}, "requires max_object_depth >= 5"),
+        ("ooxml", "pptx", 500, "limit_exceeded", "max_blocks", {"state": "unencrypted"}, {"max_object_depth": 4, "max_blocks": 0}, "requires max_object_depth >= 5"),
+        ("ooxml", "docx", 500, "limit_exceeded", "max_decoded_stream_bytes", {"state": "unencrypted"}, {"max_decoded_stream_bytes": 100, "max_total_decoded_bytes": 50}, "total cap fires first"),
+        ("pdf", "pdf", 500, "limit_exceeded", "max_decoded_stream_bytes", {"state": "unencrypted"}, {"max_decoded_stream_bytes": 100, "max_total_decoded_bytes": 50}, "total cap fires first"),
+    ):
+        cb_lim = copy.deepcopy(ref_base_lim)
+        for bk, bv in cb_ovr.items():
+            cb_lim["budgets"][bk] = bv  # type: ignore[index]
+        cb_rec = copy.deepcopy(ex4_rec)
+        cb_rec["engine"] = {"name": "docprims", "tree": "rust", "version": "0.2.0"}
+        cb_rec["format"] = {"family": cb_fam, "kind": cb_knd}
+        cb_rec["input_bytes"] = cb_in_b
+        cb_rec["security_posture"] = copy.deepcopy(cb_post)
+        if cb_kind == "limit_exceeded":
+            cb_rec["refusal"] = {"kind": "limit_exceeded", "code": cb_code, "budget": cb_lim["budgets"][cb_code]}  # type: ignore[index]
+        else:
+            cb_rec["refusal"] = {"kind": cb_kind, "code": cb_code}
+        assert_semantic_failure(
+            lambda rc=cb_rec, lm=cb_lim: check_refused_bundle_semantics("cross-budget-bad", rc, lm),
+            f"contradictory {cb_knd} {cb_code} refusal ({cb_ovr}) rejected",
+            expected_substr=cb_msg,
+        )
 
     # 6) HTML & Markdown block-syntax minimum input_bytes and truncation feasibility controls:
     for h_kind, min_b in (
