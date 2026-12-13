@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "contract:docprims-extraction/v0/refusal.schema.json",
+  "title": "docprims Extraction Refusal",
+  "description": "Closed refusal vocabulary shared across Go and Rust trees, CLI envelopes, receipts, and corpus expectations. Omits implementation-dependent observed byte counts so refusals remain byte-identical across engines.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "code"
+  ],
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": [
+        "unsupported",
+        "encrypted",
+        "limit_exceeded",
+        "malformed"
+      ]
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1
+    },
+    "budget": {
+      "$ref": "#/$defs/non_negative_safe_int"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "unsupported"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "code": {
+            "enum": [
+              "unknown_format",
+              "format_disabled",
+              "format_not_implemented_in_tree",
+              "unsupported_pdf_filter",
+              "unsupported_pdf_writing_mode",
+              "unsupported_security_handler"
+            ]
+          },
+          "budget": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "encrypted"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "code": {
+            "enum": [
+              "password_required",
+              "unsupported_encryption_revision",
+              "encrypted_archive"
+            ]
+          },
+          "budget": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "limit_exceeded"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "kind",
+          "code",
+          "budget"
+        ],
+        "properties": {
+          "code": {
+            "enum": [
+              "max_input_bytes",
+              "max_output_bytes",
+              "max_blocks",
+              "max_pages",
+              "max_archive_entries",
+              "max_decoded_stream_bytes",
+              "max_total_decoded_bytes",
+              "max_decompression_ratio",
+              "max_filter_chain_length",
+              "max_objects",
+              "max_object_depth",
+              "max_xobject_depth",
+              "max_content_operators",
+              "max_positioned_glyphs",
+              "max_recovery_scan_bytes"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "malformed"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "properties": {
+          "code": {
+            "enum": [
+              "invalid_utf8",
+              "invalid_zip",
+              "missing_required_part",
+              "invalid_ooxml_part_name",
+              "invalid_xml",
+              "invalid_pdf_header",
+              "invalid_pdf_xref",
+              "invalid_pdf_object",
+              "invalid_pdf_stream",
+              "cyclic_object_graph",
+              "invalid_cmap",
+              "coordinate_overflow"
+            ]
+          },
+          "budget": false
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "non_negative_safe_int": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  }
+}

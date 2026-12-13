@@ -1,0 +1,26 @@
+{
+  "capabilities": [
+    "contract: docprims-extraction/v0"
+  ],
+  "profile_id": "docprims:test-cap50-truncate",
+  "revision": 1,
+  "output_overflow": "truncate_partial",
+  "budgets": {
+    "max_input_bytes": 104857600,
+    "max_output_bytes": 50,
+    "max_blocks": 50000,
+    "max_pages": 10000,
+    "max_archive_entries": 10000,
+    "max_decoded_stream_bytes": 104857600,
+    "max_total_decoded_bytes": 419430400,
+    "max_decompression_ratio": 200,
+    "decompression_ratio_grace_bytes": 65536,
+    "max_filter_chain_length": 4,
+    "max_objects": 250000,
+    "max_object_depth": 64,
+    "max_xobject_depth": 16,
+    "max_content_operators": 5000000,
+    "max_positioned_glyphs": 10000000,
+    "max_recovery_scan_bytes": 8388608
+  }
+}

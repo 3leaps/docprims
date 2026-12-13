@@ -1,0 +1,25 @@
+# .fulmen/repo.yaml: repository class and polyglot profile declaration
+# Conforms to 3leaps/crucible ADR-0018 and docs/standards/repository-classes.md.
+schema: "contract:taxonomy/v0/repo-declaration.schema.json"
+class: prims
+profile: B
+profile_status: bootstrapping  # specification & schemas first; flips to 'locked' when both Go and Rust trees pass independent doccorpus expectations
+operating_trees: []            # WP0 establishes contracts & spec before Go (WP2) and Rust (WP3) Profile B trees land
+leaf: false                    # depends on canonprims (RFC 8785 JCS canonical output)
+category: library
+env_prefix: DOCPRIMS_
+umbrella_prefix: null
+surfaces: [library, cli]
+bindings:
+  rust: planned                # docprims, docprims-cli (crates.io; unpublished as of v0.1.4)
+  go: planned                  # github.com/3leaps/docprims/extract (pure Go, CGO_ENABLED=0)
+  typescript: planned          # @3leaps/docprims (npm; 0.1.x napi-rs retired in v0.2 cutover, bindings deferred until Rust+Go core stabilizes)
+  python: planned              # docprims (PyPI; deferred until Rust+Go core stabilizes)
+target_registries: [crates_io, go_proxy, npm, pypi]
+capabilities:
+  go: []                       # v0.2 target: [pdf, docx, xlsx, pptx, xml]
+  rust: []                     # v0.2 target: [pdf, docx, xlsx, pptx, xml, markdown, html]
+extensions:
+  - id: bindings-deferred-core-first
+    scope: repository
+    reason: "v0.2.0 prioritizes locked pure-Go and Rust core implementations over docprims-extraction/v0; TypeScript and Python bindings follow once core and PDF extraction stabilize"

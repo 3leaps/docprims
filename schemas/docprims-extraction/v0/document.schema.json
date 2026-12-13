@@ -1,0 +1,697 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "contract:docprims-extraction/v0/document.schema.json",
+  "title": "docprims Extracted Document",
+  "description": "Deterministic canonical JCS extraction payload. Contains zero paths, timestamps, UUIDs, or engine versions so Go and Rust produce byte-identical RFC 8785 JSON.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "capabilities",
+    "quality",
+    "text",
+    "blocks"
+  ],
+  "properties": {
+    "capabilities": {
+      "$ref": "#/$defs/capabilities"
+    },
+    "quality": {
+      "$ref": "#/$defs/quality"
+    },
+    "text": {
+      "type": "string",
+      "description": "Canonical UTF-8 text joining all emitted leaf blocks in document order with a single LF (\\n). Contains only XML 1.0 Char minus CR and minus DEL/C1 (U+007F..U+009F)."
+    },
+    "pages": {
+      "type": "array",
+      "description": "Required for paginated formats (pdf, pptx) and omitted for non-paginated formats (docx, xlsx, markdown, html, xml). Includes walked pages with zero emitted text lines.",
+      "items": {
+        "$ref": "#/$defs/page_summary"
+      }
+    },
+    "blocks": {
+      "type": "array",
+      "description": "Pre-order traversal of non-empty container blocks (pdf:page, pptx:slide) and non-empty leaf blocks.",
+      "items": {
+        "$ref": "#/$defs/block"
+      }
+    }
+  },
+  "$defs": {
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "items": {
+        "const": "contract: docprims-extraction/v0"
+      }
+    },
+    "safe_int": {
+      "type": "integer",
+      "minimum": -9007199254740991,
+      "maximum": 9007199254740991
+    },
+    "non_negative_safe_int": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "positive_safe_int": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "quality_reason": {
+      "type": "string",
+      "enum": [
+        "image_only_pages",
+        "limit_truncated",
+        "uncertain_reading_order",
+        "undecodable_glyphs"
+      ]
+    },
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "reasons"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "partial"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "description": "Strictly ascending ASCII lexicographic order with no duplicates; empty iff status is complete.",
+          "items": {
+            "$ref": "#/$defs/quality_reason"
+          },
+          "uniqueItems": true
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "complete"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reasons": {
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "const": "partial"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "reasons": {
+                "minItems": 1
+              }
+            }
+          }
+        }
+      ]
+    },
+    "page_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "page",
+        "width_mpt",
+        "height_mpt",
+        "rotation_deg",
+        "line_count",
+        "utf8_bytes",
+        "scalar_count",
+        "image_count",
+        "unmapped_glyph_count"
+      ],
+      "properties": {
+        "page": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "width_mpt": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "height_mpt": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "rotation_deg": {
+          "type": "integer",
+          "enum": [
+            0,
+            90,
+            180,
+            270
+          ]
+        },
+        "line_count": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "utf8_bytes": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "scalar_count": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "image_count": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "unmapped_glyph_count": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        }
+      }
+    },
+    "byte_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_byte",
+        "end_byte"
+      ],
+      "properties": {
+        "start_byte": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "end_byte": {
+          "$ref": "#/$defs/positive_safe_int"
+        }
+      }
+    },
+    "bbox_mpt": {
+      "type": "array",
+      "description": "[x0, y0, x1, y1] in integer millipoints (1 pt = 1000 mpt) with origin at top-left of rotated page crop/media box and x0 <= x1, y0 <= y1.",
+      "items": {
+        "$ref": "#/$defs/safe_int"
+      },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "pdf_locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "page",
+        "bbox_mpt"
+      ],
+      "properties": {
+        "kind": {
+          "const": "pdf:locator"
+        },
+        "page": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "bbox_mpt": {
+          "$ref": "#/$defs/bbox_mpt"
+        }
+      }
+    },
+    "docx_locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "part",
+        "paragraph_index"
+      ],
+      "properties": {
+        "kind": {
+          "const": "docx:locator"
+        },
+        "part": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "paragraph_index": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        }
+      }
+    },
+    "xlsx_locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "part",
+        "sheet_index",
+        "sheet_name",
+        "row_1based"
+      ],
+      "properties": {
+        "kind": {
+          "const": "xlsx:locator"
+        },
+        "part": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "sheet_index": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        },
+        "sheet_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "row_1based": {
+          "$ref": "#/$defs/positive_safe_int"
+        }
+      }
+    },
+    "pptx_slide_locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "part",
+        "slide"
+      ],
+      "properties": {
+        "kind": {
+          "const": "pptx:locator"
+        },
+        "part": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "slide": {
+          "$ref": "#/$defs/positive_safe_int"
+        }
+      }
+    },
+    "pptx_paragraph_locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "part",
+        "slide",
+        "paragraph_index"
+      ],
+      "properties": {
+        "kind": {
+          "const": "pptx:locator"
+        },
+        "part": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "slide": {
+          "$ref": "#/$defs/positive_safe_int"
+        },
+        "paragraph_index": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        }
+      }
+    },
+    "markdown_locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "index"
+      ],
+      "properties": {
+        "kind": {
+          "const": "markdown:locator"
+        },
+        "index": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        }
+      }
+    },
+    "html_locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "index"
+      ],
+      "properties": {
+        "kind": {
+          "const": "html:locator"
+        },
+        "index": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        }
+      }
+    },
+    "xml_locator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "index"
+      ],
+      "properties": {
+        "kind": {
+          "const": "xml:locator"
+        },
+        "index": {
+          "$ref": "#/$defs/non_negative_safe_int"
+        }
+      }
+    },
+    "container_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "doc_text_range",
+        "children",
+        "loc"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^p[1-9][0-9]*$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pdf:page",
+            "pptx:slide"
+          ]
+        },
+        "doc_text_range": {
+          "$ref": "#/$defs/byte_range"
+        },
+        "children": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^b(0|[1-9][0-9]*)$"
+          }
+        },
+        "loc": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pdf:page"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "loc": {
+                "$ref": "#/$defs/pdf_locator"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pptx:slide"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "loc": {
+                "$ref": "#/$defs/pptx_slide_locator"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "leaf_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "text",
+        "doc_text_range",
+        "loc"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^b(0|[1-9][0-9]*)$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "pdf:line",
+            "docx:paragraph",
+            "xlsx:row",
+            "pptx:paragraph",
+            "markdown:heading",
+            "markdown:paragraph",
+            "markdown:list_item",
+            "markdown:code",
+            "html:heading",
+            "html:paragraph",
+            "html:list_item",
+            "html:code",
+            "html:blockquote",
+            "xml:text"
+          ]
+        },
+        "parent": {
+          "type": "string",
+          "pattern": "^p[1-9][0-9]*$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1
+        },
+        "cells": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16384,
+          "items": {
+            "type": "string"
+          }
+        },
+        "doc_text_range": {
+          "$ref": "#/$defs/byte_range"
+        },
+        "loc": {
+          "type": "object"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pdf:line"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "parent"
+            ],
+            "properties": {
+              "cells": false,
+              "loc": {
+                "$ref": "#/$defs/pdf_locator"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pptx:paragraph"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "parent"
+            ],
+            "properties": {
+              "cells": false,
+              "loc": {
+                "$ref": "#/$defs/pptx_paragraph_locator"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "docx:paragraph"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parent": false,
+              "cells": false,
+              "loc": {
+                "$ref": "#/$defs/docx_locator"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "xlsx:row"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "required": [
+              "cells"
+            ],
+            "properties": {
+              "parent": false,
+              "loc": {
+                "$ref": "#/$defs/xlsx_locator"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "markdown:heading",
+                  "markdown:paragraph",
+                  "markdown:list_item",
+                  "markdown:code"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parent": false,
+              "cells": false,
+              "loc": {
+                "$ref": "#/$defs/markdown_locator"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "html:heading",
+                  "html:paragraph",
+                  "html:list_item",
+                  "html:code",
+                  "html:blockquote"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parent": false,
+              "cells": false,
+              "loc": {
+                "$ref": "#/$defs/html_locator"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "xml:text"
+              }
+            },
+            "required": [
+              "kind"
+            ]
+          },
+          "then": {
+            "properties": {
+              "parent": false,
+              "cells": false,
+              "loc": {
+                "$ref": "#/$defs/xml_locator"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "block": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/container_block"
+        },
+        {
+          "$ref": "#/$defs/leaf_block"
+        }
+      ]
+    }
+  }
+}

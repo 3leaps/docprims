@@ -1,11 +1,14 @@
 ---
-status: accepted
+status: superseded
+superseded_by: DDR-0001-ooxml-and-pdf-block-granularity.md
 date: 2026-01-27
 deciders: ["@3leapsdave"]
 roles: ["devlead"]
 ---
 
 # SDR-0002: OOXML v0 Block Granularity
+
+> **Superseded by**: [DDR-0001: Paginated Container and Coarse Block Granularity Across PDF and OOXML](DDR-0001-ooxml-and-pdf-block-granularity.md) (reclassified under the Crucible `ADR-0003` `*DR` taxonomy; historical file retained so existing links continue to resolve).
 
 ## Context
 

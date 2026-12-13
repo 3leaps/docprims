@@ -1,0 +1,74 @@
+{
+  "capabilities": [
+    "contract: docprims-extraction/v0"
+  ],
+  "quality": {
+    "status": "complete",
+    "reasons": []
+  },
+  "text": "Item\t\tCoût €\nWidget α\t10\t45.00\nNote riche\tTRUE",
+  "blocks": [
+    {
+      "id": "b0",
+      "kind": "xlsx:row",
+      "text": "Item\t\tCoût €",
+      "cells": [
+        "Item",
+        "",
+        "Coût €"
+      ],
+      "doc_text_range": {
+        "start_byte": 0,
+        "end_byte": 15
+      },
+      "loc": {
+        "kind": "xlsx:locator",
+        "part": "xl/worksheets/sheet1.xml",
+        "sheet_index": 0,
+        "sheet_name": "Synthèse",
+        "row_1based": 1
+      }
+    },
+    {
+      "id": "b1",
+      "kind": "xlsx:row",
+      "text": "Widget α\t10\t45.00",
+      "cells": [
+        "Widget α",
+        "10",
+        "45.00"
+      ],
+      "doc_text_range": {
+        "start_byte": 16,
+        "end_byte": 34
+      },
+      "loc": {
+        "kind": "xlsx:locator",
+        "part": "xl/worksheets/sheet1.xml",
+        "sheet_index": 0,
+        "sheet_name": "Synthèse",
+        "row_1based": 3
+      }
+    },
+    {
+      "id": "b2",
+      "kind": "xlsx:row",
+      "text": "Note riche\tTRUE",
+      "cells": [
+        "Note riche",
+        "TRUE"
+      ],
+      "doc_text_range": {
+        "start_byte": 35,
+        "end_byte": 50
+      },
+      "loc": {
+        "kind": "xlsx:locator",
+        "part": "xl/worksheets/sheet1.xml",
+        "sheet_index": 0,
+        "sheet_name": "Synthèse",
+        "row_1based": 4
+      }
+    }
+  ]
+}
